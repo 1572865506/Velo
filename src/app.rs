@@ -115,6 +115,21 @@ struct PdfCropRender {
     full_h: u32,
 }
 
+/// PDF 页面显示缓存：记录光栅化时的实际像素宽度，缩放变化后可判断是否需要重光栅化。
+#[derive(Clone)]
+struct PdfPageRender {
+    width: u32,
+    image: Arc<gpui::RenderImage>,
+}
+
+/// 目标像素宽与缓存宽相差超过这个范围时，按最新显示尺寸在后台重新光栅化。
+/// 允许一档以内的轻微缩放直接复用，避免滚轮连续缩放时频繁重绘。
+fn pdf_render_width_needs_update(cached_w: u32, target_w: u32) -> bool {
+    let cached = cached_w.max(1) as f32;
+    let target = target_w.max(1) as f32;
+    target > cached * 1.10 || target < cached * 0.85
+}
+
 /// PDF 连续页面流的可滚动范围：内容比窗口高时按文档范围滚动；
 /// 内容比窗口矮时也允许在窗口范围内拖动，但不能把页面拖出窗口。
 fn pdf_scroll_bounds(total_h: f32, view_h: f32) -> (f32, f32) {
@@ -127,14 +142,6 @@ fn pdf_scroll_bounds(total_h: f32, view_h: f32) -> (f32, f32) {
     }
 }
 
-/// 页面比视口窄时保持居中锁定（水平不滚动）；超过视口才允许平移到页边缘贴齐视口
-fn pdf_pan_limit_for(page_w: f32, view_w: f32) -> f32 {
-    if page_w > view_w + 0.5 {
-        (page_w - view_w) * 0.5
-    } else {
-        0.0
-    }
-}
 
 /// 归一化矩形在视图旋转后的显示坐标中重新表达（rot 为顺时针角度）
 fn pdf_rect_display(r: [f32; 4], rot: u16) -> [f32; 4] {
@@ -182,7 +189,25 @@ fn pdf_fit_pixel_width(
     let fit_w = max_w.min(max_h * dw / dh);
     fit_w
         .round()
-        .clamp(160.0, st.max_render_width_rot(page, rot).max(160.0)) as u32
+        .clamp(
+            crate::pdf::MIN_RENDER_WIDTH as f32,
+            st.max_render_width_rot(page, rot)
+                .max(crate::pdf::MIN_RENDER_WIDTH as f32),
+        ) as u32
+}
+
+/// 页面按给定显示逻辑宽度呈现时的物理像素光栅宽度（受整页最大像素预算限制）
+fn pdf_target_width_for(
+    st: &crate::pdf::PdfDocState,
+    page: usize,
+    rot: u16,
+    display_logical_w: f32,
+    dpr: f32,
+) -> u32 {
+    let min_w = crate::pdf::MIN_RENDER_WIDTH as f32;
+    let max_w = st.max_render_width_rot(page, rot).max(min_w);
+    let want = (display_logical_w.max(1.0) * dpr.max(1.0)).round();
+    want.clamp(min_w, max_w) as u32
 }
 
 /// 超高倍缩放时的矢量图视口局部重绘批次标识
@@ -607,20 +632,15 @@ struct Tab {
     pdf_page: usize,
     /// PDF 连续滚动：放大后各页纵向堆叠时的滚动偏移（逻辑像素）
     pdf_scroll: f32,
-    /// PDF 各页按屏幕分辨率光栅化后的图片（连续滚动 / 翻页共用缓存）
-    pdf_pages: Vec<Option<Arc<gpui::RenderImage>>>,
+    /// PDF 各页按当前显示尺寸光栅化后的图片（连续滚动 / 翻页共用缓存）
+    pdf_pages: Vec<Option<PdfPageRender>>,
     /// pdf_pages 对应的文档 id / 旋转代次（旋转后旧任务作废）
     pdf_pages_doc: u64,
     pdf_pages_gen: u64,
-    /// 正在后台光栅化的页（防止滚动时重复排队）
-    pdf_pages_pending: HashSet<usize>,
-    /// PDF 放大后的高分辨率页面缓存（按当前缩放重渲染）
-    pdf_hi_pages: Vec<Option<Arc<gpui::RenderImage>>>,
-    /// pdf_hi_pages 对应的文档 id / 代次
-    pdf_hi_doc: u64,
-    pdf_hi_gen: u64,
-    /// 上一批高分辨率渲染任务的取消标记
-    pdf_hi_cancel: Option<Arc<AtomicBool>>,
+    /// 页面显示缓存渲染批次代次 / 取消标记 / 当前请求（同一批不重复排队）
+    pdf_pages_batch_gen: u64,
+    pdf_pages_cancel: Option<Arc<AtomicBool>>,
+    pdf_pages_req: Option<(u64, u16, Vec<(usize, u32)>)>,
     /// 超高倍缩放时的视口局部重光栅化结果（按页存放，只覆盖当前可见区域）
     pdf_crops: Vec<Option<PdfCropRender>>,
     /// pdf_crops 对应的文档 id / 代次 / 当前批次 key
@@ -683,11 +703,9 @@ impl Tab {
             pdf_pages: Vec::new(),
             pdf_pages_doc: 0,
             pdf_pages_gen: 0,
-            pdf_pages_pending: HashSet::new(),
-            pdf_hi_pages: Vec::new(),
-            pdf_hi_doc: 0,
-            pdf_hi_gen: 0,
-            pdf_hi_cancel: None,
+            pdf_pages_batch_gen: 0,
+            pdf_pages_cancel: None,
+            pdf_pages_req: None,
             pdf_crops: Vec::new(),
             pdf_crop_doc: 0,
             pdf_crop_gen: 0,
@@ -763,8 +781,6 @@ pub struct Velo {
     last_fit_scale: f32,
     /// 当前窗口的 DPI 缩放（用于 PDF 按物理像素重新光栅化）
     dpr: f32,
-    /// 已经发起过高清重渲染的 (文档 id, 页码, 目标像素宽)，防止同一页重复排队
-    pdf_hi_key: Option<(u64, usize, u32)>,
     /// 缩略图侧栏的滚动句柄：PDF 页面变化时自动滚到对应缩略图
     thumbs_scroll: ScrollHandle,
     /// 上一次自动滚动到的 (文档 id, 页码)
@@ -801,9 +817,7 @@ pub struct Velo {
     /// 当前 PDF 连续滚动的最小 / 最大滚动偏移
     pdf_min_scroll: f32,
     pdf_max_scroll: f32,
-    /// 当前 PDF 页在连续模式下允许的横向拖动范围（正负对称，保证页面不拖出窗口）
-    pdf_pan_limit: f32,
-    /// 拖动画布开始时记录的 PDF 滚动偏移
+        /// 拖动画布开始时记录的 PDF 滚动偏移
     drag_scroll_start: f32,
     /// PDF 页码手动跳转输入框：Some(已输入的页码数字)
     page_input: Option<String>,
@@ -891,7 +905,6 @@ impl Velo {
             tb_drag_cursor0: None,
             last_fit_scale: 1.0,
             dpr: 2.0,
-            pdf_hi_key: None,
             thumbs_scroll: ScrollHandle::new(),
             thumb_auto_page: None,
             pdf_sel: None,
@@ -913,8 +926,7 @@ impl Velo {
             stage_size: (1.0, 1.0),
             pdf_min_scroll: 0.0,
             pdf_max_scroll: 0.0,
-            pdf_pan_limit: 0.0,
-            drag_scroll_start: 0.0,
+                        drag_scroll_start: 0.0,
             page_input: None,
             edit_view: None,
             overwrite_armed: false,
@@ -1243,7 +1255,6 @@ fn file_starts_with_pdf(path: &Path) -> bool {
         self.context_menu = None;
         self.pdf_sel = None;
         self.pdf_selecting = false;
-        self.pdf_hi_key = None;
         self.thumb_auto_page = None;
         self.reset_search_results();
         let reuse_list = {
@@ -1307,13 +1318,11 @@ fn file_starts_with_pdf(path: &Path) -> bool {
             tab.pdf_scroll = 0.0;
             tab.pdf_pages.clear();
             tab.pdf_pages_doc = 0;
-            tab.pdf_pages_pending.clear();
-            if let Some(c) = tab.pdf_hi_cancel.take() {
+            if let Some(c) = tab.pdf_pages_cancel.take() {
                 c.store(true, Ordering::Relaxed);
             }
-            tab.pdf_hi_pages.clear();
-            tab.pdf_hi_doc = 0;
-            tab.pdf_hi_gen = tab.pdf_hi_gen.wrapping_add(1);
+            tab.pdf_pages_batch_gen = tab.pdf_pages_batch_gen.wrapping_add(1);
+            tab.pdf_pages_req = None;
             if let Some(c) = tab.pdf_crop_cancel.take() {
                 c.store(true, Ordering::Relaxed);
             }
@@ -1375,6 +1384,7 @@ fn file_starts_with_pdf(path: &Path) -> bool {
         if is_pdf_mode {
             let dpr = self.dpr.max(1.0);
             let (stage_w, stage_h) = self.stage_size;
+            let fit_init = default_fit;
             cx.spawn(async move |this, cx| {
                 let path_bg = path.clone();
                 let opened = cx
@@ -1382,21 +1392,20 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                     .spawn(async move {
                         let byte_len = std::fs::metadata(&path_bg).map(|m| m.len()).unwrap_or(0);
                         crate::pdf::PdfDocState::open(&path_bg).and_then(|st| {
-                            // 首屏直接按屏幕物理像素光栅化：1:1 与适应视图打开即清晰，不再先位图再补高清
-                            let base_px = st.base_pixel_width(0, dpr);
-                            let fit_px = if stage_w > 1.0 && stage_h > 1.0 {
+                            // 首屏直接按当前实际显示尺寸（物理像素）光栅化：
+                            // 1:1、适应视图、甚至缩小窗口打开都一次到位，不靠 GPU 缩放整页位图。
+                            let target_px = if fit_init && stage_w > 1.0 && stage_h > 1.0 {
                                 pdf_fit_pixel_width(&st, 0, 0, stage_w, stage_h, dpr)
                             } else {
-                                0
+                                st.base_pixel_width(0, dpr)
                             };
-                            let rendered = st.render_page_pixels(0, base_px.max(fit_px), true)?;
+                            let rendered = st.render_page_pixels(0, target_px, true)?;
                             Ok((Arc::new(st), rendered, byte_len))
                         })
                     })
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     let mut prefetch_job = None;
-                    let mut hi_job: Option<(Arc<crate::pdf::PdfDocState>, f32)> = None;
                     {
                         let Some(tab) = this.tabs.get_mut(slot) else {
                             return;
@@ -1412,6 +1421,7 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                                     rendered.width,
                                     rendered.height,
                                 );
+                                let render_width = rendered.width;
                                 let (dw, dh) = st.display_size_for(0);
                                 let pages = st.pages;
                                 tab.loaded = Some(Loaded {
@@ -1425,10 +1435,13 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                                 });
                                 tab.pdf_pages = vec![None; pages];
                                 if pages > 0 {
-                                    tab.pdf_pages[0] = Some(img);
+                                    tab.pdf_pages[0] = Some(PdfPageRender {
+                                        width: render_width,
+                                        image: img,
+                                    });
                                 }
                                 tab.pdf_pages_doc = st.id;
-                                tab.pdf_pages_pending.clear();
+                                tab.pdf_pages_gen = tab.pdf_pages_gen.wrapping_add(1);
                                 tab.thumbs = vec![None; pages];
                                 tab.thumb_doc = st.id;
                                 tab.thumbs_pending.clear();
@@ -1443,9 +1456,6 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                                     .unwrap_or_default();
                                 tab.pdf = Some(st.clone());
                                 prefetch_job = Some(st.clone());
-                                if !tab.fit {
-                                    hi_job = Some((st, tab.zoom));
-                                }
                             }
                             Err(e) => {
                                 tab.loaded = None;
@@ -1454,14 +1464,8 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                         }
                     }
                     if let Some(st) = prefetch_job {
-                        // 只预取当前页 + 临近页，其余页在真正滚到/跳到时再光栅化。
                         this.ensure_pdf_text_page(slot, st.clone(), 0, cx);
-                        this.ensure_pdf_page(slot, st.clone(), 1, cx);
-                        this.ensure_pdf_page(slot, st.clone(), 2, cx);
                         this.ensure_pdf_text_page(slot, st.clone(), 1, cx);
-                    }
-                    if let Some((st, sc)) = hi_job {
-                        this.spawn_pdf_hires(slot, st, sc, cx);
                     }
                     cx.notify();
                 });
@@ -1744,7 +1748,11 @@ fn file_starts_with_pdf(path: &Path) -> bool {
             let Some(st) = tab.pdf.clone() else {
                 return Ok(());
             };
-            let cached = tab.pdf_pages.get(page).and_then(|o| o.clone());
+            let cached = tab
+                .pdf_pages
+                .get(page)
+                .and_then(|o| o.as_ref())
+                .map(|p| p.image.clone());
             (st, cached, tab.rot, tab.pdf_pages_gen)
         };
         let img = if let Some(im) = cached {
@@ -1756,17 +1764,19 @@ fn file_starts_with_pdf(path: &Path) -> bool {
             let fit_px = if sw > 1.0 && sh > 1.0 {
                 pdf_fit_pixel_width(&st, page, rot, sw, sh, dpr)
             } else {
-                0
+                base_px
             };
-            let rendered = st.render_page_pixels_rot(page, base_px.max(fit_px), rot, true)?;
+            let rendered = st.render_page_pixels_rot(page, fit_px, rot, true)?;
             let im = crate::tiled::make_render_image(rendered.bgra, rendered.width, rendered.height);
             if let Some(tab) = self.tabs.get_mut(slot) {
                 if tab.pdf_pages_doc == st.id
                     && tab.pdf_pages_gen == pages_gen
                     && tab.pdf_pages.len() == st.pages
                 {
-                    tab.pdf_pages[page] = Some(im.clone());
-                    tab.pdf_pages_pending.remove(&page);
+                    tab.pdf_pages[page] = Some(PdfPageRender {
+                        width: rendered.width,
+                        image: im.clone(),
+                    });
                 }
             }
             im
@@ -1835,69 +1845,178 @@ fn file_starts_with_pdf(path: &Path) -> bool {
         self.ensure_pdf_text_page(i, st.clone(), cur, cx);
         if cur + 1 < st.pages {
             self.ensure_pdf_text_page(i, st.clone(), cur + 1, cx);
-            self.ensure_pdf_page(i, st.clone(), cur + 1, cx);
         }
         if cur > 0 {
             self.ensure_pdf_text_page(i, st.clone(), cur - 1, cx);
-            self.ensure_pdf_page(i, st.clone(), cur - 1, cx);
         }
         cx.notify();
     }
 
-    /// 按需在后台光栅化指定 PDF 页；同一页已有任务时跳过。
-    fn ensure_pdf_page(
+    /// 取消 PDF 页面显示缓存正在进行的后台渲染批次
+    fn cancel_pdf_page_batch(tab: &mut Tab) {
+        if let Some(c) = tab.pdf_pages_cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
+        tab.pdf_pages_batch_gen = tab.pdf_pages_batch_gen.wrapping_add(1);
+        tab.pdf_pages_req = None;
+    }
+
+    /// 只保留当前页附近的 PDF 页面显示缓存，避免连续翻看占用过多纹理内存
+    fn evict_pdf_pages_around(&mut self, slot: usize, page: usize, keep_pages: &[(usize, u32)]) {
+        let Some(tab) = self.tabs.get_mut(slot) else {
+            return;
+        };
+        let lo = page.saturating_sub(3);
+        let hi = page.saturating_add(4);
+        for (i, img) in tab.pdf_pages.iter_mut().enumerate() {
+            // 低倍率缩小时一屏可能同时显示很多页，当前页前后窗口不一定覆盖全部可见页；
+            // 正在显示/预取的目标页绝不能清掉，否则会陷入「清掉→重绘→再清掉」的循环。
+            if (i < lo || i >= hi)
+                && !keep_pages.iter().any(|&(p, _)| p == i)
+                && img.is_some()
+            {
+                *img = None;
+            }
+        }
+    }
+
+    /// 按当前显示尺寸在后台光栅化 PDF 页面显示缓存。
+    /// `targets` 为 (页码, 目标物理像素宽)：缓存尺寸已匹配的页跳过；
+    /// 缩放变化时取消旧批次并按新尺寸重绘，旧图在重绘完成前继续作为过渡显示。
+    /// 这样缩小时按真实屏幕像素调用 PDFium 抗锯齿光栅化，不再把高分辨率整页图交给
+    /// GPU 直接缩小（容易出现矢量字发锐 / 位图与文字发虚不一致）。
+    fn ensure_pdf_pages(
         &mut self,
         slot: usize,
         st: Arc<crate::pdf::PdfDocState>,
-        page: usize,
+        targets: &[(usize, u32)],
         cx: &mut Context<Self>,
     ) {
-        if page >= st.pages {
+        let doc_id = st.id;
+        let pages = st.pages;
+        let Some(tab) = self.tabs.get(slot) else {
+            return;
+        };
+        if tab.pdf_pages_doc != doc_id || tab.pdf_pages.len() != pages {
             return;
         }
-        let id = st.id;
-        let (uid, rot, pages_gen) = {
-            let Some(tab) = self.tabs.get_mut(slot) else {
-                return;
-            };
-            if tab.pdf_pages_doc != id
-                || tab.pdf.as_ref().map(|p| p.id) != Some(id)
-                || tab.pdf_pages.get(page).map_or(true, |o| o.is_some())
-                || !tab.pdf_pages_pending.insert(page)
-            {
-                return;
+        let rot = tab.rot;
+        let mut wanted: Vec<(usize, u32)> = Vec::new();
+        for &(page, target) in targets {
+            if page >= pages {
+                continue;
             }
-            (tab.uid, tab.rot, tab.pdf_pages_gen)
-        };
-        let st_page = st.clone();
-        let dpr = self.dpr.max(1.0);
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    let w = st_page.base_pixel_width_rot(page, dpr, rot);
-                    st_page.render_page_pixels_rot(page, w, rot, true).ok()
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                let Some(tab) = this.tabs.get_mut(slot) else {
-                    return;
-                };
-                if tab.uid != uid || tab.pdf_pages_doc != id || tab.pdf_pages_gen != pages_gen {
+            let min_w = crate::pdf::MIN_RENDER_WIDTH;
+            let max_w = st.max_render_width_rot(page, rot).max(min_w as f32) as u32;
+            let target = target.clamp(min_w, max_w);
+            let cached = tab.pdf_pages.get(page).and_then(|o| o.as_ref());
+            let need = match cached {
+                Some(p) => pdf_render_width_needs_update(p.width, target),
+                None => true,
+            };
+            if need && !wanted.iter().any(|&(p, _)| p == page) {
+                wanted.push((page, target));
+            }
+        }
+        if wanted.is_empty() {
+            let need_cancel = tab.pdf_pages_cancel.is_some();
+            let _ = tab;
+            if need_cancel {
+                if let Some(tab) = self.tabs.get_mut(slot) {
+                    if let Some(c) = tab.pdf_pages_cancel.take() {
+                        c.store(true, Ordering::Relaxed);
+                    }
+                    tab.pdf_pages_batch_gen = tab.pdf_pages_batch_gen.wrapping_add(1);
+                    tab.pdf_pages_req = None;
+                }
+            }
+            return;
+        }
+        // 已有在途批次已覆盖当前所有待渲染页（目标宽度一致）时不重复取消重排
+        if tab.pdf_pages_cancel.is_some() {
+            if let Some((req_doc, req_rot, req_jobs)) = tab.pdf_pages_req.as_ref() {
+                if *req_doc == doc_id
+                    && *req_rot == rot
+                    && wanted
+                        .iter()
+                        .all(|w| req_jobs.iter().any(|r| r == w))
+                {
                     return;
                 }
-                tab.pdf_pages_pending.remove(&page);
+            }
+        }
+        let cur_page = tab.pdf_page;
+        let pages_gen = tab.pdf_pages_gen;
+        wanted.sort_unstable_by_key(|&(p, _)| p);
+        let key = (doc_id, rot, wanted.clone());
+        let (batch_gen, cancel, exec_jobs) = {
+            let tab = &mut self.tabs[slot];
+            if let Some(c) = tab.pdf_pages_cancel.take() {
+                c.store(true, Ordering::Relaxed);
+            }
+            tab.pdf_pages_batch_gen = tab.pdf_pages_batch_gen.wrapping_add(1);
+            let batch_gen = tab.pdf_pages_batch_gen;
+            let cancel = Arc::new(AtomicBool::new(false));
+            tab.pdf_pages_cancel = Some(cancel.clone());
+            tab.pdf_pages_req = Some(key);
+            let mut jobs = wanted;
+            // 当前页优先，其余按页序补齐
+            jobs.sort_by_key(|&(p, _)| if p == cur_page { 0usize } else { 1usize });
+            (batch_gen, cancel, jobs)
+        };
+        cx.spawn(async move |this, cx| {
+            for (page, target_w) in exec_jobs {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let st_page = st.clone();
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        st_page
+                            .render_page_pixels_rot(page, target_w, rot, true)
+                            .ok()
+                    })
+                    .await;
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
                 let Some(rendered) = res else {
-                    return;
+                    continue;
                 };
-                let img = crate::tiled::make_render_image(
+                let width = rendered.width;
+                let image = crate::tiled::make_render_image(
                     rendered.bgra,
                     rendered.width,
                     rendered.height,
                 );
-                if page < tab.pdf_pages.len() {
-                    tab.pdf_pages[page] = Some(img);
-                    cx.notify();
+                let _ = this.update(cx, |this, cx| {
+                    let Some(tab) = this.tabs.get_mut(slot) else {
+                        return;
+                    };
+                    if tab.pdf_pages_doc != doc_id
+                        || tab.pdf_pages_gen != pages_gen
+                        || tab.pdf_pages_batch_gen != batch_gen
+                        || tab.rot != rot
+                        || cancel.load(Ordering::Relaxed)
+                    {
+                        return;
+                    }
+                    if page < tab.pdf_pages.len() {
+                        tab.pdf_pages[page] = Some(PdfPageRender { width, image });
+                        cx.notify();
+                    }
+                });
+            }
+            let _ = this.update(cx, |this, _cx| {
+                if let Some(tab) = this.tabs.get_mut(slot) {
+                    if tab.pdf_pages_doc == doc_id
+                        && tab.pdf_pages_gen == pages_gen
+                        && tab.pdf_pages_batch_gen == batch_gen
+                    {
+                        tab.pdf_pages_cancel = None;
+                        tab.pdf_pages_req = None;
+                    }
                 }
             });
         })
@@ -2300,12 +2419,6 @@ fn file_starts_with_pdf(path: &Path) -> bool {
             if let Some(c) = tab.pdf_crop_cancel.take() {
                 c.store(true, Ordering::Relaxed);
             }
-            // 切到局部渲染模式后不再需要整页高分辨率位图
-            if let Some(c) = tab.pdf_hi_cancel.take() {
-                c.store(true, Ordering::Relaxed);
-            }
-            tab.pdf_hi_pages.clear();
-            tab.pdf_hi_gen = tab.pdf_hi_gen.wrapping_add(1);
             tab.pdf_crop_gen = tab.pdf_crop_gen.wrapping_add(1);
             let gen = tab.pdf_crop_gen;
             // 平移/滚动时保留上一块局部图作为过渡，等新区域渲染好再替换，避免拖动后先变糊或空白
@@ -2332,7 +2445,6 @@ fn file_starts_with_pdf(path: &Path) -> bool {
             tab.pdf_crop_cancel = Some(cancel.clone());
             (gen, cancel)
         };
-        self.pdf_hi_key = None;
         let layout: Vec<(f32, f32, f32)> = boxes.to_vec();
         cx.spawn(async move |this, cx| {
             for k in keys {
@@ -2399,147 +2511,6 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                     }
                 });
             }
-        })
-        .detach();
-    }
-
-    /// 放大 PDF 时按当前缩放 × 系统 DPI 在后台重新光栅化（当前页优先，其余页顺序补齐）。
-    /// 旧批次通过取消标记尽快停下，避免快速滚轮缩放堆积大量渲染任务。
-    fn spawn_pdf_hires(
-        &mut self,
-        slot: usize,
-        st: Arc<crate::pdf::PdfDocState>,
-        scale: f32,
-        cx: &mut Context<Self>,
-    ) {
-        let dpr = self.dpr.max(1.0);
-        let target_scale = scale.max(0.05) * dpr;
-        let pages = st.pages;
-        if pages == 0 {
-            return;
-        }
-        let cur_page = self
-            .tabs
-            .get(slot)
-            .map(|t| t.pdf_page)
-            .unwrap_or(0)
-            .min(pages - 1);
-        // 超高倍缩放：整页位图无论怎么提高分辨率都会被 6000px / 36MP 上限截住，
-        // 改由 ensure_pdf_crops 按视口局部重光栅化，这里不再做无意义的整页渲染。
-        let rot = self.tabs.get(slot).map(|t| t.rot).unwrap_or(0);
-        if st.needs_viewport_crop_rot(cur_page, target_scale, rot) {
-            let tab = &mut self.tabs[slot];
-            if let Some(c) = tab.pdf_hi_cancel.take() {
-                c.store(true, Ordering::Relaxed);
-            }
-            tab.pdf_hi_pages.clear();
-            tab.pdf_hi_gen = tab.pdf_hi_gen.wrapping_add(1);
-            self.pdf_hi_key = None;
-            return;
-        }
-        let base_px = st.base_pixel_width_rot(cur_page, dpr, rot);
-        let target_w = st
-            .screen_width_for_rot(cur_page, target_scale, rot)
-            .max(base_px);
-        self.spawn_pdf_hires_width(slot, st, cur_page, target_w, cx);
-    }
-
-    /// 适应窗口模式下，当窗口物理像素宽于默认整页图时补一张按适应尺寸光栅化的清晰图
-    fn spawn_pdf_fit_hires(
-        &mut self,
-        slot: usize,
-        st: Arc<crate::pdf::PdfDocState>,
-        target_w: u32,
-        cx: &mut Context<Self>,
-    ) {
-        let pages = st.pages;
-        if pages == 0 {
-            return;
-        }
-        let cur_page = self
-            .tabs
-            .get(slot)
-            .map(|t| t.pdf_page)
-            .unwrap_or(0)
-            .min(pages - 1);
-        self.spawn_pdf_hires_width(slot, st, cur_page, target_w, cx);
-    }
-
-    fn spawn_pdf_hires_width(
-        &mut self,
-        slot: usize,
-        st: Arc<crate::pdf::PdfDocState>,
-        cur_page: usize,
-        target_w: u32,
-        cx: &mut Context<Self>,
-    ) {
-        let dpr = self.dpr.max(1.0);
-        let rot = self.tabs.get(slot).map(|t| t.rot).unwrap_or(0);
-        let target_w = target_w
-            .min(st.max_render_width_rot(cur_page, rot).max(160.0).round() as u32)
-            .max(160);
-        let base_px = st.base_pixel_width_rot(cur_page, dpr, rot);
-        let need = target_w > base_px.saturating_add(32);
-        let doc_id = st.id;
-        let pages = st.pages;
-        let (gen, cancel) = {
-            let tab = &mut self.tabs[slot];
-            if let Some(c) = tab.pdf_hi_cancel.take() {
-                c.store(true, Ordering::Relaxed);
-            }
-            tab.pdf_hi_gen = tab.pdf_hi_gen.wrapping_add(1);
-            let gen = tab.pdf_hi_gen;
-            tab.pdf_hi_doc = doc_id;
-            if need {
-                // 只缓存当前页的高分辨率位图，避免多页 × 36MP 把显卡纹理吃满
-                tab.pdf_hi_pages = vec![None; pages];
-            } else {
-                tab.pdf_hi_pages.clear();
-            }
-            let cancel = Arc::new(AtomicBool::new(false));
-            tab.pdf_hi_cancel = if need { Some(cancel.clone()) } else { None };
-            (gen, cancel)
-        };
-        if !need {
-            self.pdf_hi_key = None;
-            return;
-        }
-        self.pdf_hi_key = Some((doc_id, cur_page, target_w));
-        let i = cur_page;
-        cx.spawn(async move |this, cx| {
-            if cancel.load(Ordering::Relaxed) {
-                return;
-            }
-            let st_page = st.clone();
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    st_page
-                        .render_page_pixels_rot(i, target_w, rot, true)
-                        .ok()
-                })
-                .await;
-            if cancel.load(Ordering::Relaxed) {
-                return;
-            }
-            let Some(rendered) = res else { return };
-            let img = crate::tiled::make_render_image(
-                rendered.bgra,
-                rendered.width,
-                rendered.height,
-            );
-            let _ = this.update(cx, |this, cx| {
-                let Some(tab) = this.tabs.get_mut(slot) else {
-                    return;
-                };
-                if tab.pdf_hi_doc != doc_id || tab.pdf_hi_gen != gen || tab.rot != rot {
-                    return;
-                }
-                if i < tab.pdf_hi_pages.len() {
-                    tab.pdf_hi_pages[i] = Some(img);
-                    cx.notify();
-                }
-            });
         })
         .detach();
     }
@@ -3514,11 +3485,7 @@ fn file_starts_with_pdf(path: &Path) -> bool {
         tab.zoom = 1.0;
         tab.pan = point(px(0.), px(0.));
         tab.pdf_scroll = 0.0;
-        if let Some(c) = tab.pdf_hi_cancel.take() {
-            c.store(true, Ordering::Relaxed);
-        }
-        tab.pdf_hi_pages.clear();
-        tab.pdf_hi_gen = tab.pdf_hi_gen.wrapping_add(1);
+        Self::cancel_pdf_page_batch(tab);
         if let Some(c) = tab.pdf_crop_cancel.take() {
             c.store(true, Ordering::Relaxed);
         }
@@ -3526,24 +3493,12 @@ fn file_starts_with_pdf(path: &Path) -> bool {
         tab.pdf_crop_keys = None;
         tab.pdf_crop_gen = tab.pdf_crop_gen.wrapping_add(1);
         tab.pdf_pages = vec![None; pages];
-        tab.pdf_pages_pending.clear();
         tab.pdf_pages_gen = tab.pdf_pages_gen.wrapping_add(1);
-        self.pdf_hi_key = None;
         self.pdf_sel = None;
         self.pdf_selecting = false;
         self.pdf_hover_text = false;
         if let Err(e) = self.load_pdf_page_into_loaded(slot, page) {
             self.show_toast(format!("旋转后渲染失败：{e}"), cx);
-        }
-        let cur = self.tabs[slot].pdf_page;
-        let st_opt = self.tabs[slot].pdf.clone();
-        if let Some(st) = st_opt {
-            if cur + 1 < st.pages {
-                self.ensure_pdf_page(slot, st.clone(), cur + 1, cx);
-            }
-            if cur > 0 {
-                self.ensure_pdf_page(slot, st, cur - 1, cx);
-            }
         }
         cx.notify();
     }
@@ -3760,7 +3715,7 @@ fn file_starts_with_pdf(path: &Path) -> bool {
             self.drag_side = None;
             self.dragging = false;
         } else {
-            if let Some(c) = self.tabs.get(i).and_then(|t| t.pdf_hi_cancel.as_ref()) {
+            if let Some(c) = self.tabs.get(i).and_then(|t| t.pdf_pages_cancel.as_ref()) {
                 c.store(true, Ordering::Relaxed);
             }
             self.tabs.remove(i);
@@ -4478,18 +4433,15 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                 let top = (sh - old_dh) / 2.0;
                 let rx = ((ax - left) / old_dw).clamp(0.0, 1.0);
                 let ry = ((ay - top) / old_dh).clamp(0.0, 1.0);
-                let (boxes, total_h) = pdf_cont_layout(&st.page_sizes, new_zoom, sw, sh, rot);
-                let (lo, hi) = pdf_scroll_bounds(total_h, sh);
+                let (boxes, _total_h) = pdf_cont_layout(&st.page_sizes, new_zoom, sw, sh, rot);
                 let b = boxes.get(cur_page).copied().unwrap_or((0.0, 0.0, 0.0));
-                new_scroll = (b.0 + ry * b.2 - ay).clamp(lo, hi);
+                new_scroll = b.0 + ry * b.2 - ay;
                 let x_new = (sw - b.1) / 2.0;
-                let limit = pdf_pan_limit_for(b.1, sw);
-                new_pan_x = (ax - x_new - rx * b.1).clamp(-limit, limit);
+                new_pan_x = ax - x_new - rx * b.1;
             } else {
                 // 连续滚动：保持鼠标下面的页面内容不动
-                let (old_boxes, old_total) = pdf_cont_layout(&st.page_sizes, old_zoom, sw, sh, rot);
-                let (old_lo, old_hi) = pdf_scroll_bounds(old_total, sh);
-                let old_scroll = self.tabs[slot].pdf_scroll.clamp(old_lo, old_hi);
+                let (old_boxes, _old_total) = pdf_cont_layout(&st.page_sizes, old_zoom, sw, sh, rot);
+                let old_scroll = self.tabs[slot].pdf_scroll;
                 let content_y = old_scroll + ay;
                 let mut idx = cur_page.min(old_boxes.len().saturating_sub(1));
                 let mut best_d = f32::MAX;
@@ -4513,20 +4465,17 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                 let old_left = (sw - ob.1) / 2.0 + old_pan_x;
                 let rx = ((ax - old_left) / ob.1.max(1.0)).clamp(0.0, 1.0);
                 let ry = ((content_y - ob.0) / ob.2.max(1.0)).clamp(0.0, 1.0);
-                let (new_boxes, new_total) = pdf_cont_layout(&st.page_sizes, new_zoom, sw, sh, rot);
-                let (new_lo, new_hi) = pdf_scroll_bounds(new_total, sh);
+                let (new_boxes, _new_total) = pdf_cont_layout(&st.page_sizes, new_zoom, sw, sh, rot);
                 let nb = new_boxes.get(idx).copied().unwrap_or((0.0, 1.0, 1.0));
-                new_scroll = (nb.0 + ry * nb.2 - ay).clamp(new_lo, new_hi);
+                new_scroll = nb.0 + ry * nb.2 - ay;
                 let x_new = (sw - nb.1) / 2.0;
-                let limit = pdf_pan_limit_for(nb.1, sw);
-                new_pan_x = (ax - x_new - rx * nb.1).clamp(-limit, limit);
+                new_pan_x = ax - x_new - rx * nb.1;
             }
             let tab = &mut self.tabs[slot];
             tab.fit = false;
             tab.zoom = new_zoom;
             tab.pdf_scroll = new_scroll;
             tab.pan = point(px(new_pan_x), px(0.));
-            self.spawn_pdf_hires(slot, st, new_zoom, cx);
             cx.notify();
             return;
         }
@@ -4655,14 +4604,12 @@ fn file_starts_with_pdf(path: &Path) -> bool {
         let slot = self.active.min(self.tabs.len() - 1);
         if self.tabs[slot].pdf.is_some() {
             let page = self.tabs[slot].pdf_page;
+            {
+                let tab = &mut self.tabs[slot];
+                Self::cancel_pdf_page_batch(tab);
+            }
             let _ = self.load_pdf_page_into_loaded(slot, page);
             let tab = &mut self.tabs[slot];
-            if let Some(c) = tab.pdf_hi_cancel.take() {
-                c.store(true, Ordering::Relaxed);
-            }
-            tab.pdf_hi_pages.clear();
-            tab.pdf_hi_gen = tab.pdf_hi_gen.wrapping_add(1);
-            self.pdf_hi_key = None;
             self.pdf_sel = None;
             self.pdf_selecting = false;
             self.clear_pdf_crops(slot);
@@ -4696,7 +4643,6 @@ fn file_starts_with_pdf(path: &Path) -> bool {
             tab.pdf_scroll = scroll;
             tab.pan = point(px(0.), px(0.));
             self.pdf_sel = None;
-            self.spawn_pdf_hires(slot, st, 1.0, cx);
             cx.notify();
             return;
         }
@@ -4798,10 +4744,10 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                 let left = (pane_w - w) / 2.0;
                 let top = (pane_h - h) / 2.0;
                 let img_opt = tab
-                    .pdf_hi_pages
+                    .pdf_pages
                     .get(page)
-                    .and_then(|o| o.clone())
-                    .or_else(|| tab.pdf_pages.get(page).and_then(|o| o.clone()));
+                    .and_then(|o| o.as_ref())
+                    .map(|p| p.image.clone());
                 let mut pg = div()
                     .absolute()
                     .left(px(left))
@@ -4867,10 +4813,10 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                         .border_color(gpui::rgba(0x00000024))
                         .overflow_hidden();
                     let img_opt = tab
-                        .pdf_hi_pages
+                        .pdf_pages
                         .get(i)
-                        .and_then(|o| o.clone())
-                        .or_else(|| tab.pdf_pages.get(i).and_then(|o| o.clone()));
+                        .and_then(|o| o.as_ref())
+                        .map(|p| p.image.clone());
                     if let Some(im) = img_opt {
                         pg = pg.child(
                             img(gpui::ImageSource::Render(im))
@@ -4933,7 +4879,19 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                 .top(px(top))
                 .w(px(dw))
                 .h(px(dh))
+                .bg(rgb(0xffffff))
                 .overflow_hidden();
+            // 透明像素用棋盘格衬底显示（白底 + 灰色棋盘格），
+            // 这样透明区域和真正的不透明白色内容能一眼区分。
+            img_box = img_box.child(
+                div()
+                    .absolute()
+                    .left(px(0.))
+                    .top(px(0.))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .bg(gpui::checkerboard(rgb(0xd8d8d8), 10.0)),
+            );
             let tiled_base = if l.tiled.is_some() {
                 tab.tiled
                     .as_ref()
@@ -5385,11 +5343,10 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                     let is_pdf = tab.pdf.is_some();
                     if is_pdf {
                         let st = tab.pdf.clone().unwrap();
-                        let (boxes, total_h) =
+                        let (boxes, _total_h) =
                             pdf_cont_layout(&st.page_sizes, tab.zoom, side_w, pane_h, tab.rot);
-                        let (lo, hi) = pdf_scroll_bounds(total_h, pane_h);
-                        let new_scroll =
-                            (scroll0 - f32::from(dy)).clamp(lo, hi);
+                        // 与图片模式一致：PDF 也允许自由拖出窗口，不再夹在文档/窗口范围内
+                        let new_scroll = scroll0 - f32::from(dy);
                         let mut best_page = this.tabs[slot].pdf_page;
                         let mut best_vis = -1.0_f32;
                         for (i, b) in boxes.iter().enumerate() {
@@ -5401,10 +5358,7 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                                 best_page = i;
                             }
                         }
-                        let cur_w = boxes.get(best_page).map(|b| b.1).unwrap_or(0.0);
-                        let x_limit = pdf_pan_limit_for(cur_w, side_w);
-                        let new_pan =
-                            point(px((f32::from(base.x) + f32::from(dx)).clamp(-x_limit, x_limit)), px(0.));
+                        let new_pan = point(base.x + dx, px(0.));
                         let tab_m = &mut this.tabs[slot];
                         tab_m.pan = new_pan;
                         tab_m.pdf_scroll = new_scroll;
@@ -5422,11 +5376,9 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                             if let Some(ot) = this.tabs.get_mut(other_slot) {
                                 if !ot.fit {
                                     if let Some(ost) = ot.pdf.clone() {
-                                        let (ob, ototal) =
+                                        let (ob, _ototal) =
                                             pdf_cont_layout(&ost.page_sizes, ot.zoom, other_w, pane_h, ot.rot);
-                                        let (olo, ohi) = pdf_scroll_bounds(ototal, pane_h);
-                                        let oscroll =
-                                            (scroll_o - f32::from(dy)).clamp(olo, ohi);
+                                        let oscroll = scroll_o - f32::from(dy);
                                         let mut best = ot.pdf_page;
                                         let mut best_vis = -1.0_f32;
                                         for (i, b) in ob.iter().enumerate() {
@@ -5438,12 +5390,7 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                                                 best = i;
                                             }
                                         }
-                                        let ow = ob.get(best).map(|b| b.1).unwrap_or(0.0);
-                                        let ox_limit = pdf_pan_limit_for(ow, other_w);
-                                        ot.pan = point(
-                                            px((f32::from(base_o.x) + f32::from(dx)).clamp(-ox_limit, ox_limit)),
-                                            px(0.),
-                                        );
+                                        ot.pan = point(base_o.x + dx, px(0.));
                                         ot.pdf_scroll = oscroll;
                                         if best_vis > 0.0 {
                                             ot.pdf_page = best;
@@ -5695,7 +5642,7 @@ fn fit_scale(sw: f32, sh: f32, iw: f32, ih: f32) -> f32 {
 const PDF_PAGE_GAP: f32 = 18.0;
 
 /// 计算 PDF 连续纵向排版：每页 (top, 宽, 高)，以及总内容高度。
-/// 每页宽度按「屏幕光栅化像素宽 × 缩放倍数」算，页与页之间留固定间隔。
+/// 每页 100% 宽度按 96 DPI 从 pt 换算成逻辑像素，再乘缩放倍数；页与页之间留固定间隔。
 fn pdf_cont_layout(
     page_sizes: &[(f32, f32)],
     zoom: f32,
@@ -5710,7 +5657,7 @@ fn pdf_cont_layout(
     for &(pw, ph) in page_sizes {
         let pw = pw.max(1.0);
         let ph = ph.max(1.0);
-        let bw = ((pw * 2.4).round() as u32).clamp(1400, 2600) as f32;
+        let bw = crate::pdf::display_width_for_points(pw) as f32;
         let bh = (bw * ph / pw).round().max(1.0);
         let (base_w, base_h) = if swap { (bh, bw) } else { (bw, bh) };
         let w = base_w * zoom;
@@ -6000,14 +5947,14 @@ impl Render for Velo {
             if let Some(st) = &pdf_doc {
                 let (boxes, total_h) = pdf_cont_layout(&st.page_sizes, zoom, stage_w, stage_h, rot);
                 let (scroll_min, scroll_max) = pdf_scroll_bounds(total_h, stage_h);
-                let (mut scroll, mut best, old_page) = {
+                let (scroll, mut best, old_page) = {
                     let tab = self.cur_mut();
-                    let scroll = tab.pdf_scroll.clamp(scroll_min, scroll_max);
-                    tab.pdf_scroll = scroll;
+                    // 拖动画布时可自由移出窗口：这里保留原始偏移，不再强行拉回文档范围；
+                    // 滚轮 / 翻页 / 跳转等操作仍按 scroll_min..scroll_max 正常滚动。
+                    let scroll = tab.pdf_scroll;
                     let old_page = tab.pdf_page.min(boxes.len().saturating_sub(1));
                     (scroll, old_page, old_page)
                 };
-                scroll = scroll.clamp(scroll_min, scroll_max);
                 let mut best_vis = -1.0_f32;
                 for (i, b) in boxes.iter().enumerate() {
                     let top = b.0;
@@ -6022,8 +5969,7 @@ impl Render for Velo {
                     best = old_page;
                 }
                 self.cur_mut().pdf_page = best;
-                let w_page = boxes.get(best).map(|b| b.1).unwrap_or(0.0);
-                self.pdf_pan_limit = pdf_pan_limit_for(w_page, stage_w);
+                let _w_page = boxes.get(best).map(|b| b.1).unwrap_or(0.0);
                 self.pdf_min_scroll = scroll_min;
                 self.pdf_max_scroll = scroll_max;
                 pdf_cont_snap = Some((boxes, scroll, scroll_max));
@@ -6031,13 +5977,17 @@ impl Render for Velo {
         } else {
             self.pdf_min_scroll = 0.0;
             self.pdf_max_scroll = 0.0;
-            self.pdf_pan_limit = 0.0;
         }
         let pdf_page = self.cur().pdf_page;
         let slot = self.active.min(self.tabs.len().saturating_sub(1));
+        let dpr = self.dpr.max(1.0);
+        // PDF 页面位图始终按「当前实际显示尺寸 × DPI」调用 PDFium 光栅化：
+        // 缩小视图也按较小目标尺寸重新抗锯齿绘制，放大则提高目标尺寸；已缓存的旧图
+        // 在后台重绘完成前继续作为过渡显示，因此不会出现矢量字锐、位图/文字发虚不一致。
         if pdf_active {
             if let Some(st) = pdf_doc.clone() {
                 self.ensure_pdf_text_page(slot, st.clone(), pdf_page, cx);
+                let mut targets: Vec<(usize, u32)> = Vec::new();
                 if pdf_cont {
                     if let Some((boxes, scroll, _)) = pdf_cont_snap.as_ref() {
                         // 只光栅化当前视口里的页（前后各预取半屏），不再加载整本 PDF。
@@ -6046,20 +5996,37 @@ impl Render for Velo {
                             if top + b.2 < -stage_h * 0.5 || top > stage_h * 1.5 {
                                 continue;
                             }
-                            self.ensure_pdf_page(slot, st.clone(), i, cx);
-                        }
-                        // 滚动经过的页只保留当前页附近一小窗，避免连续翻看得越久内存越高。
-                        let keep_lo = pdf_page.saturating_sub(3);
-                        let keep_hi = pdf_page.saturating_add(4).min(st.pages);
-                        if let Some(tab) = self.tabs.get_mut(slot) {
-                            for (i, img) in tab.pdf_pages.iter_mut().enumerate() {
-                                if (i < keep_lo || i >= keep_hi) && img.is_some() {
-                                    *img = None;
-                                }
+                            // 超过整页光栅上限的超高倍缩放交给视口局部渲染，避免申请巨型整页位图
+                            if b.1 * dpr > st.max_render_width_rot(i, rot) * 1.02 {
+                                continue;
                             }
+                            targets.push((i, pdf_target_width_for(&st, i, rot, b.1, dpr)));
                         }
                     }
+                } else {
+                    let pages = st.pages;
+                    let cur = pdf_page.min(pages.saturating_sub(1));
+                    let mut pages_to_show = vec![cur];
+                    if cur + 1 < pages {
+                        pages_to_show.push(cur + 1);
+                    }
+                    if cur > 0 {
+                        pages_to_show.push(cur - 1);
+                    }
+                    if cur + 2 < pages {
+                        pages_to_show.push(cur + 2);
+                    }
+                    for p in pages_to_show {
+                        let (dw0, dh0) = st.display_size_for_rot(p, rot);
+                        let (dw0, dh0) = (dw0.max(1) as f32, dh0.max(1) as f32);
+                        let sc = fit_scale(stage_w, stage_h, dw0, dh0).max(0.01);
+                        let target = pdf_target_width_for(&st, p, rot, dw0 * sc, dpr);
+                        targets.push((p, target));
+                    }
                 }
+                self.ensure_pdf_pages(slot, st, &targets, cx);
+                // 滚动经过的页只保留当前页附近一小窗，避免连续翻看得越久内存越高。
+                self.evict_pdf_pages_around(slot, pdf_page, &targets);
             }
         }
         if self.split_on && self.tabs.len() > 1 {
@@ -6069,22 +6036,41 @@ impl Render for Velo {
                 (self.split_slot(SplitSide::Right), split_right_w),
             ];
             for (s_slot, s_w) in sides {
-                let (st_opt, fit_s, zoom_s, scroll_raw, rot_s) = match self.tabs.get(s_slot) {
-                    Some(t) => (t.pdf.clone(), t.fit, t.zoom, t.pdf_scroll, t.rot),
-                    None => continue,
-                };
+                let (st_opt, fit_s, zoom_s, scroll_raw, rot_s, page_s) =
+                    match self.tabs.get(s_slot) {
+                        Some(t) => (t.pdf.clone(), t.fit, t.zoom, t.pdf_scroll, t.rot, t.pdf_page),
+                        None => continue,
+                    };
                 let Some(st) = st_opt else { continue };
                 if fit_s {
-                    // 适应视图下分栏每页单独显示，当前页仍按需请求文本/图片
-                    let cur_p = self.tabs.get(s_slot).map(|t| t.pdf_page).unwrap_or(0);
+                    // 适应视图下分栏每页单独显示，当前页及相邻页按分栏宽度光栅化
+                    let pages = st.pages;
+                    let cur_p = page_s.min(pages.saturating_sub(1));
                     self.ensure_pdf_text_page(s_slot, st.clone(), cur_p, cx);
-                    self.ensure_pdf_page(s_slot, st.clone(), cur_p, cx);
+                    let mut targets = Vec::new();
+                    let mut list = vec![cur_p];
+                    if cur_p + 1 < pages {
+                        list.push(cur_p + 1);
+                    }
+                    if cur_p > 0 {
+                        list.push(cur_p - 1);
+                    }
+                    for p in list {
+                        let (dw0, dh0) = st.display_size_for_rot(p, rot_s);
+                        let (dw0, dh0) = (dw0.max(1) as f32, dh0.max(1) as f32);
+                        let sc = fit_scale(s_w, stage_h, dw0, dh0).max(0.01);
+                        targets.push((
+                            p,
+                            pdf_target_width_for(&st, p, rot_s, dw0 * sc, dpr),
+                        ));
+                    }
+                    self.ensure_pdf_pages(s_slot, st, &targets, cx);
+                    self.evict_pdf_pages_around(s_slot, cur_p, &targets);
                     continue;
                 }
-                let (s_boxes, s_total) =
+                let (s_boxes, _s_total) =
                     pdf_cont_layout(&st.page_sizes, zoom_s, s_w, stage_h, rot_s);
-                let (s_lo, s_hi) = pdf_scroll_bounds(s_total, stage_h);
-                let s_scroll = scroll_raw.clamp(s_lo, s_hi);
+                let s_scroll = scroll_raw;
                 let view_bot = s_scroll + stage_h;
                 let mut best = 0usize;
                 let mut best_vis = -1.0_f32;
@@ -6101,33 +6087,23 @@ impl Render for Velo {
                         best_vis = vis;
                         best = i;
                     }
-                    vis_pages.push(i);
-                }
-                for i in vis_pages {
-                    self.ensure_pdf_page(s_slot, st.clone(), i, cx);
-                }
-                self.ensure_pdf_text_page(s_slot, st.clone(), best, cx);
-                let keep_lo = best.saturating_sub(3);
-                let keep_hi = best.saturating_add(4).min(st.pages);
-                if let Some(tab) = self.tabs.get_mut(s_slot) {
-                    for (i, img) in tab.pdf_pages.iter_mut().enumerate() {
-                        if (i < keep_lo || i >= keep_hi) && img.is_some() {
-                            *img = None;
-                        }
+                    if b.1 * dpr <= st.max_render_width_rot(i, rot_s) * 1.02 {
+                        vis_pages.push((i, pdf_target_width_for(&st, i, rot_s, b.1, dpr)));
                     }
                 }
+                self.ensure_pdf_text_page(s_slot, st.clone(), best, cx);
+                self.ensure_pdf_pages(s_slot, st, &vis_pages, cx);
+                self.evict_pdf_pages_around(s_slot, best, &vis_pages);
             }
         }
         let mut pdf_crop_snap: Vec<Option<PdfCropRender>> = Vec::new();
-        let dpr = self.dpr.max(1.0);
-        // 连续滚动：普通放大走整页高清重光栅化；超过整页上限的超高倍缩放改走
-        // 视口局部重光栅化（只渲染当前窗口可见的页面区域，4000% 也保持物理像素清晰）。
+        // 连续滚动：超过整页上限的超高倍缩放改走视口局部重光栅化
+        // （只渲染当前窗口可见的页面区域，4000% 也保持物理像素清晰）。
         if pdf_cont {
             if let (Some(st), Some((boxes, scroll, _))) =
                 (pdf_doc.as_ref(), pdf_cont_snap.as_ref())
             {
                 let target_scale = zoom * dpr;
-                let base_px = st.base_pixel_width_rot(pdf_page, dpr, rot);
                 if st.needs_viewport_crop_rot(pdf_page, target_scale, rot) {
                     // 拖动过程中先保留上一块高清局部图随页面移动，避免每帧重渲染被反复取消；
                     // 松开鼠标后的下一帧再按新视口重渲染，出图更快也更稳定。
@@ -6143,54 +6119,22 @@ impl Render for Velo {
                             cx,
                         );
                     }
-                    self.pdf_hi_key = None;
                 } else {
                     self.clear_pdf_crops(slot);
-                    let target = st
-                        .screen_width_for_rot(pdf_page, target_scale, rot)
-                        .max(base_px);
-                    let need = target > base_px.saturating_add(32);
-                    if need {
-                        let key = (st.id, pdf_page, target);
-                        if self.pdf_hi_key != Some(key) {
-                            self.spawn_pdf_hires_width(slot, st.clone(), pdf_page, target, cx);
-                        }
-                    } else {
-                        self.pdf_hi_key = None;
-                    }
                 }
             }
         } else if pdf_active {
-            // 适应视图下页面宽度可能超过默认整页图的物理像素（大窗口 / 高 DPI），按需补清晰图
-            if let Some(st) = pdf_doc.as_ref() {
-                let fit_px = pdf_fit_pixel_width(st, pdf_page, rot, stage_w, stage_h, dpr);
-                let base_px = st.base_pixel_width_rot(pdf_page, dpr, rot);
-                if fit_px > base_px.saturating_add(32) {
-                    let key = (st.id, pdf_page, fit_px);
-                    if self.pdf_hi_key != Some(key) {
-                        self.spawn_pdf_hires_width(slot, st.clone(), pdf_page, fit_px, cx);
-                    }
-                } else if self.pdf_hi_key.is_some() {
-                    let tab = &mut self.tabs[slot];
-                    if let Some(c) = tab.pdf_hi_cancel.take() {
-                        c.store(true, Ordering::Relaxed);
-                    }
-                    tab.pdf_hi_pages.clear();
-                    tab.pdf_hi_gen = tab.pdf_hi_gen.wrapping_add(1);
-                    self.pdf_hi_key = None;
-                }
-            }
+            self.clear_pdf_crops(slot);
         }
         if pdf_active {
             pdf_crop_snap = self.cur().pdf_crops.clone();
         }
         let pdf_pages_snap: Vec<Option<Arc<gpui::RenderImage>>> = if pdf_active {
-            self.cur().pdf_pages.clone()
-        } else {
-            Vec::new()
-        };
-        let pdf_hi_snap: Vec<Option<Arc<gpui::RenderImage>>> = if pdf_active {
-            self.cur().pdf_hi_pages.clone()
+            self.cur()
+                .pdf_pages
+                .iter()
+                .map(|o| o.as_ref().map(|p| p.image.clone()))
+                .collect()
         } else {
             Vec::new()
         };
@@ -7158,16 +7102,11 @@ impl Render for Velo {
                     let dy = event.position.y - this.drag_start.y;
                     let base = this.pan_start;
                     if this.cur().pdf.is_some() {
-                        // PDF 连续滚动：竖向/横向都在窗口范围内拖动页面，页面不会被拖出窗口
-                        let lo = this.pdf_min_scroll;
-                        let hi = this.pdf_max_scroll;
-                        let x_limit = this.pdf_pan_limit;
+                        // PDF 连续滚动：与图片 / SVG 一样自由平移，允许把页面拖出窗口
                         let scroll0 = this.drag_scroll_start;
                         let tab = this.cur_mut();
-                        let nx = (f32::from(base.x) + f32::from(dx)).clamp(-x_limit, x_limit);
-                        tab.pan = point(px(nx), px(0.));
-                        tab.pdf_scroll =
-                            (scroll0 - f32::from(dy)).clamp(lo, hi);
+                        tab.pan = point(base.x + dx, px(0.));
+                        tab.pdf_scroll = scroll0 - f32::from(dy);
                     } else {
                         let tab = this.cur_mut();
                         tab.pan = point(base.x + dx, base.y + dy);
@@ -7409,11 +7348,7 @@ impl Render for Velo {
                     .border_1()
                     .border_color(gpui::rgba(0x00000024))
                     .overflow_hidden();
-                if let Some(im) = pdf_hi_snap
-                    .get(i)
-                    .and_then(|o| o.clone())
-                    .or_else(|| pdf_pages_snap.get(i).and_then(|o| o.clone()))
-                {
+                if let Some(im) = pdf_pages_snap.get(i).and_then(|o| o.clone()) {
                     pg = pg.child(
                         img(gpui::ImageSource::Render(im))
                             .size_full()
@@ -7519,12 +7454,7 @@ impl Render for Velo {
                     .border_1()
                     .border_color(gpui::rgba(0x00000024))
                     .overflow_hidden();
-                if let Some(im) = pdf_hi_snap
-                    .get(pdf_page)
-                    .cloned()
-                    .flatten()
-                    .or_else(|| pdf_pages_snap.get(pdf_page).cloned().flatten())
-                {
+                if let Some(im) = pdf_pages_snap.get(pdf_page).cloned().flatten() {
                     boxed = boxed.child(
                         img(gpui::ImageSource::Render(im))
                             .size_full()
@@ -7697,12 +7627,23 @@ impl Render for Velo {
                 .top(px(box_top))
                 .w(px(disp_w))
                 .h(px(disp_h))
+                .bg(rgb(0xffffff))
                 .when(pdf_active && !edit_active, |d| {
-                    d.bg(rgb(0xffffff))
-                        .border_1()
+                    d.border_1()
                         .border_color(gpui::rgba(0x00000024))
                 })
                 .overflow_hidden();
+            // 透明像素用棋盘格衬底显示（白底 + 灰色棋盘格）：
+            // 不透明图片会完全盖住衬底，透明图片则能清楚区分透明区与白色内容。
+            boxed = boxed.child(
+                div()
+                    .absolute()
+                    .left(px(0.))
+                    .top(px(0.))
+                    .w(px(disp_w))
+                    .h(px(disp_h))
+                    .bg(gpui::checkerboard(rgb(0xd8d8d8), 10.0)),
+            );
             if let Some(base) = tiled_base {
                 boxed = boxed.child(
                     img(gpui::ImageSource::Render(base))
@@ -9263,7 +9204,14 @@ impl Render for Velo {
             )
             .child(
                 c::text_btn(pal, "bb-100", "1:1", !fit && (zoom - 1.0).abs() < 0.001)
-                    .tip("实际大小 1:1，一个图片像素对应一个屏幕像素（1）", dark)
+                    .tip(
+                        if pdf_active {
+                            "实际大小 1:1：按标准 96 DPI 显示 PDF 页面（1）"
+                        } else {
+                            "实际大小 1:1，一个图片像素对应一个屏幕像素（1）"
+                        },
+                        dark,
+                    )
                     .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| this.actual_size(cx))),
             )
             .child(
@@ -10367,7 +10315,7 @@ fn supported_formats_card(pal: Palette) -> Div {
         ),
         ("新一代格式", &["HEIC", "HEIF", "AVIF", "JPEG XL"]),
         ("矢量图",
-            &["SVG", "SVGZ", "EPS", "AI (PDF 兼容 / PostScript)"],
+            &["SVG", "SVGZ", "EPS", "AI (PDF 兼容 / PostScript)", "EMF"],
         ),
         (
             "相机 RAW",

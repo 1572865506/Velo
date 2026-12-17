@@ -1,0 +1,685 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Velo 效率测评报告 · 2026-12</title>
+<link rel="preconnect" href="https://miaoda.feishu.cn">
+<link rel="stylesheet" href="https://miaoda.feishu.cn/fonts/css2?family=Noto+Sans+SC:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@500;600;700&display=swap">
+<style>
+:root{
+  --bg:#f3f5f9; --card:#ffffff; --ink:#111527; --ink-2:#3c4356; --muted:#6b7387; --faint:#9aa1b4;
+  --line:rgba(17,21,39,.08); --line-strong:rgba(17,21,39,.13);
+  --blue:#4f6ef7; --violet:#7c5cff; --teal:#10b5a5; --amber:#f59e0b; --pink:#ec4899;
+  --mono:'JetBrains Mono','Cascadia Code','SFMono-Regular',Consolas,monospace;
+  --sans:'Noto Sans SC','Microsoft YaHei UI','Microsoft YaHei','PingFang SC',sans-serif;
+  --shadow:0 1px 2px rgba(15,23,42,.04),0 18px 42px -26px rgba(15,23,42,.28);
+  --radius:24px;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:
+  radial-gradient(1000px 520px at 8% -8%, rgba(79,110,247,.10), transparent 60%),
+  radial-gradient(900px 480px at 100% 0%, rgba(124,92,255,.09), transparent 58%),
+  var(--bg);
+  color:var(--ink);font-family:var(--sans);-webkit-font-smoothing:antialiased;line-height:1.55}
+a{color:inherit;text-decoration:none}
+button{font:inherit;cursor:pointer}
+.wrap{width:min(1180px, calc(100% - 40px));margin:0 auto}
+.topbar{position:sticky;top:0;z-index:50;background:rgba(255,255,255,.82);backdrop-filter:blur(18px) saturate(150%);border-bottom:1px solid var(--line)}
+.topbar-in{height:64px;display:flex;align-items:center;justify-content:space-between;gap:18px}
+.brand{display:flex;align-items:center;gap:11px;font-weight:800;letter-spacing:-.02em}
+.brand-mark{width:34px;height:34px;border-radius:11px;background:linear-gradient(135deg,#4c7dff 0%,#6d5dfc 55%,#8b5cf6 100%);position:relative;box-shadow:0 6px 14px -5px rgba(79,110,247,.6);flex:none}
+.brand-mark:before{content:"";position:absolute;left:9px;top:9px;width:15px;height:15px;border:2.5px solid #fff;border-radius:5px;opacity:.95}
+.brand-mark:after{content:"";position:absolute;right:7px;bottom:6px;width:10px;height:2.5px;border-radius:3px;background:#fff;transform:rotate(45deg);transform-origin:right center;opacity:.95}
+.brand small{display:block;font-size:10px;font-weight:600;color:var(--muted);letter-spacing:.14em;text-transform:uppercase;line-height:1.1}
+.nav-links{display:flex;align-items:center;gap:4px}
+.nav-links a{padding:8px 13px;border-radius:10px;font-size:13px;font-weight:600;color:var(--muted);transition:.2s}
+.nav-links a:hover{color:var(--ink);background:rgba(17,21,39,.05)}
+.nav-chip{font-family:var(--mono);font-size:11px;font-weight:600;color:#3f4b73;background:#eef1fb;border:1px solid #dfe5fb;padding:6px 10px;border-radius:999px;white-space:nowrap}
+main{padding:28px 0 56px}
+
+/* ---------- hero ---------- */
+.hero{position:relative;overflow:hidden;border-radius:30px;background:linear-gradient(125deg,#0a1024 0%,#141a3b 42%,#2a2470 78%,#4933a5 100%);color:#fff;padding:46px 46px 42px;box-shadow:0 30px 60px -36px rgba(23,24,74,.65)}
+.hero:before{content:"";position:absolute;inset:0;background-image:linear-gradient(rgba(255,255,255,.045) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,.045)1px,transparent 1px);background-size:44px 44px;mask-image:linear-gradient(115deg,rgba(0,0,0,.75),transparent 72%)}
+.hero:after{content:"";position:absolute;width:520px;height:520px;right:-150px;top:-220px;background:radial-gradient(circle,rgba(110,168,255,.55),rgba(124,92,255,.18) 42%,transparent 68%);filter:blur(8px);pointer-events:none}
+.hero-in{position:relative;z-index:1;display:grid;grid-template-columns:minmax(0,1.4fr) minmax(300px,.8fr);gap:34px;align-items:center}
+.eyebrow{display:inline-flex;align-items:center;gap:9px;font-family:var(--mono);font-size:11px;letter-spacing:.15em;color:#aebcff;text-transform:uppercase;margin-bottom:18px}
+.eyebrow i{width:8px;height:8px;border-radius:50%;background:#61e6c4;box-shadow:0 0 0 4px rgba(97,230,196,.15);display:inline-block}
+.hero h1{margin:0 0 14px;font-size:clamp(36px,5vw,60px);line-height:1.08;letter-spacing:-.04em;font-weight:900}
+.hero h1 em{font-style:normal;background:linear-gradient(90deg,#9bc1ff,#c7b4ff 55%,#7ee8d3);-webkit-background-clip:text;background-clip:text;color:transparent}
+.hero p{margin:0;color:rgba(232,236,255,.74);font-size:15px;max-width:580px}
+.hero-meta{display:flex;flex-wrap:wrap;gap:8px;margin-top:24px}
+.hero-meta span{font-size:12px;color:rgba(235,238,255,.82);background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.13);padding:6px 11px;border-radius:999px;backdrop-filter:blur(6px)}
+.hero-stats{display:grid;gap:10px}
+.hero-stat{display:flex;align-items:center;justify-content:space-between;gap:14px;background:rgba(255,255,255,.075);border:1px solid rgba(255,255,255,.14);border-radius:18px;padding:15px 18px;backdrop-filter:blur(10px)}
+.hero-stat .lab{font-size:12px;color:rgba(230,234,255,.68)}
+.hero-stat .val{font-family:var(--mono);font-weight:700;font-size:20px;letter-spacing:-.03em;color:#fff;white-space:nowrap}
+.hero-stat .val small{font-size:11px;font-weight:500;color:#aebcff;margin-left:3px}
+.hero-stat .bar{height:3px;border-radius:99px;background:rgba(255,255,255,.13);margin-top:9px;overflow:hidden}
+.hero-stat .bar i{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,#6fd6ff,#a78bfa)}
+.hero-stat .lab-row{display:flex;justify-content:space-between;align-items:baseline}
+
+/* ---------- section titles ---------- */
+.section{margin-top:26px}
+.sec-head{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;margin:0 4px 12px}
+.sec-title{margin:0;font-size:19px;font-weight:800;letter-spacing:-.02em}
+.sec-title span{font-family:var(--mono);font-size:11px;font-weight:600;color:var(--blue);background:#e9eeff;border-radius:7px;padding:3px 7px;margin-right:9px;vertical-align:2px}
+.sec-sub{margin:0;color:var(--muted);font-size:12.5px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow)}
+
+/* ---------- KPI ---------- */
+.kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-top:16px}
+.kpi{padding:20px 21px 18px;position:relative;overflow:hidden}
+.kpi .k-top{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:12px}
+.kpi .k-label{font-size:12px;font-weight:600;color:var(--muted)}
+.kpi .k-icon{width:30px;height:30px;border-radius:10px;display:grid;place-items:center;background:#f1f4fb;color:#4e5d8a;flex:none}
+.kpi .k-num{font-family:var(--mono);font-size:29px;line-height:1;letter-spacing:-.05em;font-weight:700;color:var(--ink);white-space:nowrap}
+.kpi .k-num small{font-family:var(--sans);font-size:13px;font-weight:600;color:var(--muted);letter-spacing:0;margin-left:4px}
+.kpi .k-desc{margin-top:10px;font-size:12px;color:var(--muted);min-height:19px}
+.kpi.featured{background:linear-gradient(145deg,#ffffff 0%,#f4f3ff 100%);border-color:#dedaff}
+.kpi.featured:before{content:"";position:absolute;right:-34px;top:-44px;width:130px;height:130px;border-radius:50%;background:radial-gradient(circle,rgba(124,92,255,.18),transparent 68%)}
+.kpi.featured .k-num{color:#4436c9}
+.kpi.featured .k-icon{background:#ebe8ff;color:#5b4be0}
+.kpi .tag{display:inline-flex;align-items:center;gap:4px;font-size:10.5px;font-weight:700;border-radius:999px;padding:2px 7px;margin-left:6px;vertical-align:2px;background:#e9f9f4;color:#0a8c7f}
+
+/* ---------- bar chart ---------- */
+.chart-card{padding:22px 24px 14px}
+.legend-row{display:flex;flex-wrap:wrap;align-items:center;gap:7px;margin:0 0 14px}
+.fbtn{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);background:#fff;color:var(--ink-2);font-size:12px;font-weight:600;padding:6px 12px;border-radius:999px;transition:.2s}
+.fbtn:hover{border-color:var(--line-strong);background:#f8f9fc}
+.fbtn.active{background:#151b33;color:#fff;border-color:#151b33}
+.fbtn i{width:7px;height:7px;border-radius:50%;display:inline-block}
+.barlist{display:flex;flex-direction:column}
+.brow{display:grid;grid-template-columns:minmax(150px,220px) minmax(0,1fr) 92px;align-items:center;gap:12px;padding:7px 4px;border-radius:10px;transition:background .15s}
+.brow:hover{background:#f7f8fc}
+.brow .bname{min-width:0;display:flex;align-items:center;gap:8px}
+.brow .bname .nm{font-size:12.5px;font-weight:600;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fmt{font-family:var(--mono);font-size:9.5px;font-weight:700;padding:2px 5px;border-radius:5px;background:#f0f2f7;color:#596179;flex:none;letter-spacing:.02em;min-width:31px;text-align:center}
+.btrack{height:10px;border-radius:99px;background:#eff1f6;overflow:hidden;position:relative}
+.bfill{height:100%;border-radius:99px;transition:width .6s cubic-bezier(.2,.8,.2,1);min-width:8px}
+.brow .bval{font-family:var(--mono);font-size:12px;font-weight:700;text-align:right;color:var(--ink);white-space:nowrap}
+.brow .bval small{font-weight:500;color:var(--faint);font-size:10px;display:block;line-height:1.25}
+.chart-foot{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;font-size:11px;color:var(--faint);padding:10px 4px 4px;border-top:1px dashed var(--line);margin-top:8px}
+
+/* ---------- scatter + categories ---------- */
+.two-col{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(300px,.65fr);gap:14px}
+.scatter-card{padding:22px 24px 16px;position:relative;overflow:hidden}
+.scatter-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:4px}
+.scatter-head h3{margin:0;font-size:15px;font-weight:800;letter-spacing:-.01em}
+.scatter-head p{margin:4px 0 0;color:var(--muted);font-size:12px}
+#scatter{width:100%;height:auto;display:block;overflow:visible}
+#scatter .grid{stroke:rgba(17,21,39,.075);stroke-width:1}
+#scatter .axis{fill:var(--faint);font-family:var(--mono);font-size:10px}
+#scatter .axis-title{fill:var(--muted);font-family:var(--sans);font-size:11px;font-weight:600}
+#scatter .dot{cursor:pointer;transition:r .15s, opacity .15s;stroke:#fff;stroke-width:1.5}
+#scatter .dot:hover{opacity:1 !important}
+#scatter .pt-label{font-family:var(--sans);font-size:10.5px;font-weight:600;fill:#252b45;paint-order:stroke;stroke:#fff;stroke-width:3px;stroke-linejoin:round;pointer-events:none}
+#scatter .callout-line{stroke:rgba(17,21,39,.18);stroke-width:1;stroke-dasharray:3 3}
+.tip{position:absolute;z-index:10;pointer-events:none;opacity:0;transition:opacity .12s;background:#12182f;color:#fff;border-radius:12px;padding:10px 12px;font-size:11.5px;line-height:1.55;box-shadow:0 14px 30px -12px rgba(0,0,0,.45);min-width:180px}
+.tip b{font-weight:700;font-size:12px;display:block;margin-bottom:2px}
+.tip .tiprow{display:flex;justify-content:space-between;gap:16px;color:#c6cde8}
+.tip .tiprow span:last-child{font-family:var(--mono);color:#fff}
+.cat-card{padding:20px 20px 14px;display:flex;flex-direction:column}
+.cat-card h3{margin:0 0 3px;font-size:15px;font-weight:800}
+.cat-card .sub{font-size:11.5px;color:var(--muted);margin-bottom:12px}
+.cat-item{padding:10px 0;border-top:1px solid var(--line)}
+.cat-item:first-of-type{border-top:0;padding-top:2px}
+.cat-top{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px}
+.cat-name{display:flex;align-items:center;gap:7px;font-size:12.5px;font-weight:600}
+.cat-name i{width:8px;height:8px;border-radius:50%;flex:none}
+.cat-count{font-family:var(--mono);font-size:10px;color:var(--faint);margin-left:2px}
+.cat-time{font-family:var(--mono);font-size:12px;font-weight:700}
+.cat-bar{height:6px;border-radius:99px;background:#eff1f6;overflow:hidden;margin-bottom:5px}
+.cat-bar i{display:block;height:100%;border-radius:99px}
+.cat-meta{display:flex;justify-content:space-between;gap:8px;font-size:10.5px;color:var(--faint);font-family:var(--mono)}
+
+/* ---------- memory ---------- */
+.mem-card{padding:22px 24px 16px}
+.mem-legend{display:flex;gap:14px;flex-wrap:wrap;margin:2px 0 12px;font-size:11.5px;color:var(--muted)}
+.mem-legend span{display:inline-flex;align-items:center;gap:6px}
+.mem-legend i{width:10px;height:10px;border-radius:3px;display:inline-block}
+.mem-row{display:grid;grid-template-columns:minmax(150px,220px) minmax(0,1fr) 112px;gap:12px;align-items:center;padding:8px 4px;border-radius:10px}
+.mem-row:hover{background:#f7f8fc}
+.mem-name{display:flex;align-items:center;gap:8px;min-width:0}
+.mem-name .nm{font-size:12.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mem-bars{display:flex;flex-direction:column;gap:4px}
+.mem-line{display:flex;align-items:center;gap:8px}
+.mem-line .m-track{flex:1;height:7px;border-radius:99px;background:#f1f3f8;overflow:hidden}
+.mem-line .m-fill{height:100%;border-radius:99px;min-width:5px}
+.mem-val{font-family:var(--mono);font-size:11px;font-weight:600;white-space:nowrap;text-align:right;color:var(--ink-2)}
+.mem-val small{font-weight:500;color:var(--faint);font-size:9.5px}
+.mem-row .delta{font-family:var(--mono);font-size:10px;text-align:right;color:var(--muted);white-space:nowrap}
+.note{background:#f7f8fc;border:1px dashed var(--line-strong);border-radius:14px;padding:11px 14px;font-size:12px;color:var(--ink-2);line-height:1.7}
+.note b{color:var(--ink)}
+
+/* ---------- table ---------- */
+.table-card{padding:20px 22px 16px}
+.table-tools{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px}
+.search{display:flex;align-items:center;gap:8px;background:#f5f6fa;border:1px solid var(--line);border-radius:11px;padding:8px 12px;min-width:240px;flex:1;max-width:360px}
+.search input{border:0;outline:0;background:transparent;font:inherit;font-size:12.5px;color:var(--ink);width:100%}
+.search svg{flex:none;opacity:.45}
+.count-note{font-size:11.5px;color:var(--faint);white-space:nowrap}
+.table-scroll{overflow:auto;border:1px solid var(--line);border-radius:14px;max-height:620px}
+table{width:100%;border-collapse:separate;border-spacing:0;font-size:12px;min-width:860px}
+thead th{position:sticky;top:0;z-index:2;background:#f8f9fc;color:var(--muted);font-size:10.5px;font-weight:700;text-align:left;letter-spacing:.03em;padding:10px 12px;border-bottom:1px solid var(--line);white-space:nowrap;cursor:pointer;user-select:none}
+thead th span.sort{opacity:.35;margin-left:3px;font-family:var(--mono);font-size:9px}
+thead th.asc span.sort,thead th.desc span.sort{opacity:1;color:var(--blue)}
+tbody td{padding:9px 12px;border-bottom:1px solid rgba(17,21,39,.055);vertical-align:middle;white-space:nowrap}
+tbody tr:last-child td{border-bottom:0}
+tbody tr:hover td{background:#fafbff}
+td.file-cell{white-space:normal;min-width:190px;max-width:280px}
+td.file-cell .fname{font-weight:600;color:var(--ink);font-size:12px;line-height:1.35}
+td.file-cell .fmeta{font-size:10.5px;color:var(--faint);margin-top:2px;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+td.num{font-family:var(--mono);font-size:11.5px;font-weight:600;color:var(--ink-2);text-align:right}
+th.num{text-align:right}
+.pill{display:inline-flex;align-items:center;gap:4px;font-size:10.5px;font-weight:700;padding:3px 8px;border-radius:999px;background:#e9f9f3;color:#0a8c7f}
+.pill:before{content:"";width:5px;height:5px;border-radius:50%;background:#10b981}
+.cat-pill{display:inline-flex;align-items:center;gap:5px;font-size:10.5px;color:var(--ink-2);white-space:nowrap}
+.cat-pill i{width:6px;height:6px;border-radius:50%;display:inline-block}
+.empty{padding:34px;text-align:center;color:var(--muted);font-size:13px}
+
+/* ---------- findings & method ---------- */
+.findings{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.finding{padding:21px 22px;position:relative;overflow:hidden}
+.finding .f-no{font-family:var(--mono);font-size:10.5px;font-weight:700;color:#8d96b3;letter-spacing:.1em;margin-bottom:9px}
+.finding h3{margin:0 0 7px;font-size:16px;font-weight:800;letter-spacing:-.02em;line-height:1.4}
+.finding p{margin:0;color:var(--ink-2);font-size:12.5px;line-height:1.75}
+.finding p b{color:var(--ink);font-family:var(--mono);font-weight:700}
+.finding .accent{position:absolute;right:20px;top:18px;width:34px;height:34px;border-radius:11px;display:grid;place-items:center}
+.finding.a .accent{background:#eef0ff;color:#4f6ef7}
+.finding.b .accent{background:#e9f9f6;color:#0d9488}
+.finding.c .accent{background:#fff4e5;color:#d97706}
+.finding.d .accent{background:#fdf0f7;color:#db2777}
+.method{margin-top:14px;padding:22px 24px;display:grid;grid-template-columns:minmax(0,1fr) minmax(250px,.65fr);gap:24px;align-items:start}
+.method h3{margin:0 0 10px;font-size:14px;font-weight:800}
+.method ul{margin:0;padding:0;list-style:none;display:grid;gap:7px}
+.method li{position:relative;padding-left:16px;font-size:12px;color:var(--ink-2);line-height:1.65}
+.method li:before{content:"";position:absolute;left:0;top:7px;width:5px;height:5px;border-radius:50%;background:#a5b0cf}
+.method .env{display:grid;gap:6px;background:#f7f8fc;border:1px solid var(--line);border-radius:14px;padding:13px 15px}
+.method .env div{display:flex;justify-content:space-between;gap:10px;font-size:11.5px}
+.method .env span:first-child{color:var(--faint);white-space:nowrap}
+.method .env span:last-child{color:var(--ink-2);font-weight:600;text-align:right}
+footer{margin-top:24px;padding:18px 4px 0;display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;color:var(--faint);font-size:11px;border-top:1px solid var(--line)}
+footer b{color:var(--ink-2);font-weight:700}
+
+/* ---------- motion / responsive ---------- */
+@keyframes rise{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
+.rise{animation:rise .55s cubic-bezier(.2,.7,.2,1) both}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
+@media (max-width:980px){
+  .hero-in{grid-template-columns:1fr;gap:24px}
+  .kpis{grid-template-columns:repeat(2,1fr)}
+  .two-col{grid-template-columns:1fr}
+  .hero{padding:34px 28px}
+  .nav-links{display:none}
+}
+@media (max-width:620px){
+  .wrap{width:min(100% - 24px,1180px)}
+  .kpis{grid-template-columns:1fr}
+  .findings{grid-template-columns:1fr}
+  .method{grid-template-columns:1fr}
+  .brow{grid-template-columns:minmax(0,1fr) 74px;gap:8px}
+  .brow .btrack{grid-column:1 / -1;grid-row:2}
+  .brow .bname .nm{white-space:normal}
+  .mem-row{grid-template-columns:minmax(0,1fr) 98px;gap:8px}
+  .mem-bars{grid-column:1 / -1;grid-row:2}
+  .hero{padding:28px 20px;border-radius:24px}
+  .hero h1{font-size:36px}
+  .card{border-radius:20px}
+  .chart-card,.scatter-card,.mem-card,.table-card,.method,.finding{padding-left:16px;padding-right:16px}
+}
+@media print{
+  body{background:#fff}
+  .topbar{position:static;box-shadow:none}
+  .hero{border-radius:0}
+  .card{box-shadow:none;break-inside:avoid}
+  .table-scroll{max-height:none;overflow:visible}
+}
+</style>
+</head>
+<body>
+
+<nav class="topbar">
+  <div class="wrap topbar-in">
+    <a class="brand" href="#top" aria-label="Velo Performance Lab">
+      <span class="brand-mark"></span>
+      <span>Velo <small>Performance Lab</small></span>
+    </a>
+    <div class="nav-links">
+      <a href="#times">耗时分布</a>
+      <a href="#scale">体积关系</a>
+      <a href="#memory">内存画像</a>
+      <a href="#data">全部数据</a>
+      <a href="#findings">关键发现</a>
+    </div>
+    <span class="nav-chip">Release 0.1.1 · 2026-12-17</span>
+  </div>
+</nav>
+
+<main id="top" class="wrap">
+
+  <!-- ===== Hero ===== -->
+  <section class="hero rise">
+    <div class="hero-in">
+      <div>
+        <div class="eyebrow"><i></i> EFFICIENCY REPORT · WINDOWS x64</div>
+        <h1>快，且<em>稳定</em>。</h1>
+        <p>覆盖 19 种格式、29 个真实样本的 Velo 加载效率实测。从 20 KB 的样张到 1.36 GB 的芯片显微 TIFF，看首屏速度、内存峰值与缩略图表现。</p>
+        <div class="hero-meta">
+          <span>Rust + GPUI</span>
+          <span>i7-8700K · 64 GB RAM</span>
+          <span>Windows 11 专业版</span>
+          <span>Release 构建</span>
+        </div>
+      </div>
+      <div class="hero-stats">
+        <div class="hero-stat">
+          <div style="flex:1">
+            <div class="lab-row"><span class="lab">样本通过率</span><span class="val">29 / 29</span></div>
+            <div class="bar"><i style="width:100%"></i></div>
+          </div>
+        </div>
+        <div class="hero-stat">
+          <div style="flex:1">
+            <div class="lab-row"><span class="lab">全部样本平均首屏</span><span class="val">1020<small>ms</small></span></div>
+            <div class="bar"><i style="width:53%"></i></div>
+          </div>
+        </div>
+        <div class="hero-stat">
+          <div style="flex:1">
+            <div class="lab-row"><span class="lab">大型 TIFF 平均首屏</span><span class="val">861<small>ms</small></span></div>
+            <div class="bar"><i style="width:45%"></i></div>
+          </div>
+        </div>
+        <div class="hero-stat">
+          <div style="flex:1">
+            <div class="lab-row"><span class="lab">缩略图平均耗时</span><span class="val">211<small>ms</small></span></div>
+            <div class="bar"><i style="width:22%"></i></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===== KPI ===== -->
+  <section class="kpis" aria-label="核心指标">
+    <div class="card kpi featured rise" style="animation-delay:.04s">
+      <div class="k-top"><span class="k-label">最大文件 · 首屏</span><span class="k-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L4.5 13.5H11L10 22l8.5-11.5H12L13 2z"/></svg></span></div>
+      <div class="k-num">0.91<small>s</small><span class="tag">1.36 GB</span></div>
+      <div class="k-desc">Apple A4.tif · 19234 × 18930 · 常驻仅 97.9 MB</div>
+    </div>
+    <div class="card kpi rise" style="animation-delay:.08s">
+      <div class="k-top"><span class="k-label">最慢首屏样本</span><span class="k-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></span></div>
+      <div class="k-num">1.90<small>s</small></div>
+      <div class="k-desc">1 (13).jpg · 70.9 MB · 101.8 MP 超高像素解码</div>
+    </div>
+    <div class="card kpi rise" style="animation-delay:.12s">
+      <div class="k-top"><span class="k-label">最高峰值内存</span><span class="k-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19V9m5 10V5m5 14v-7m5 7V8"/></svg></span></div>
+      <div class="k-num">381<small>MB</small></div>
+      <div class="k-desc">Apple A4.tif 加载峰值；完成后回落至 97.9 MB</div>
+    </div>
+    <div class="card kpi rise" style="animation-delay:.16s">
+      <div class="k-top"><span class="k-label">格式兼容</span><span class="k-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.2 4.2L19 6.8"/></svg></span></div>
+      <div class="k-num">19<small>种格式</small></div>
+      <div class="k-desc">29 个样本加载与缩略图全部通过</div>
+    </div>
+  </section>
+
+  <!-- ===== 首屏耗时 ===== -->
+  <section id="times" class="section">
+    <div class="sec-head">
+      <div>
+        <h2 class="sec-title"><span>01</span>首屏耗时分布</h2>
+        <p class="sec-sub">从进程启动到设置稳定首屏（含窗口创建）。数值越小越好，点击标签筛选类别。</p>
+      </div>
+    </div>
+    <div class="card chart-card">
+      <div class="legend-row" id="bar-filters"></div>
+      <div class="barlist" id="barlist"></div>
+      <div class="chart-foot">
+        <span>窗口创建基线约 0.46–0.55 s（所有样本基本一致）</span>
+        <span>时间分辨率约 ±50 ms · 热缓存单次实测</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===== 体积关系 + 分类 ===== -->
+  <section id="scale" class="section">
+    <div class="two-col">
+      <div class="card scatter-card">
+        <div class="scatter-head">
+          <div>
+            <h3>文件体积 vs 首屏耗时</h3>
+            <p>横轴为对数刻度的文件体积，气泡大小代表峰值内存。大文件并不意味着慢。</p>
+          </div>
+          <span class="nav-chip" style="background:#f1f4fb;border-color:#e0e6f5;color:#4d5c8c">LOG SCALE</span>
+        </div>
+        <div style="position:relative">
+          <svg id="scatter" viewBox="0 0 860 430" role="img" aria-label="文件体积与首屏耗时散点图"></svg>
+          <div class="tip" id="scatter-tip"></div>
+        </div>
+      </div>
+      <div class="card cat-card">
+        <h3>分类型效率概览</h3>
+        <div class="sub">各类别平均值 · 首屏 / 峰值内存 / 缩略图</div>
+        <div id="cat-list"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===== 内存 ===== -->
+  <section id="memory" class="section">
+    <div class="sec-head">
+      <div>
+        <h2 class="sec-title"><span>03</span>内存画像</h2>
+        <p class="sec-sub">加载峰值（Peak Working Set）与加载完成后的常驻内存对比，单位 MB，展示内存占用最高的 10 个样本。</p>
+      </div>
+    </div>
+    <div class="card mem-card">
+      <div class="mem-legend">
+        <span><i style="background:#c7d0f8"></i>加载峰值</span>
+        <span><i style="background:#4f6ef7"></i>常驻内存</span>
+      </div>
+      <div id="memlist"></div>
+    </div>
+  </section>
+
+  <!-- ===== 数据表 ===== -->
+  <section id="data" class="section">
+    <div class="sec-head">
+      <div>
+        <h2 class="sec-title"><span>04</span>全部样本数据</h2>
+        <p class="sec-sub">点击表头可排序，输入关键词可筛选文件名、格式或类别。</p>
+      </div>
+    </div>
+    <div class="card table-card">
+      <div class="table-tools">
+        <label class="search">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+          <input id="table-search" type="search" placeholder="搜索文件 / 格式 / 类别…" aria-label="搜索测试数据">
+        </label>
+        <span class="count-note" id="table-count"></span>
+      </div>
+      <div class="table-scroll">
+        <table id="data-table">
+          <thead>
+            <tr>
+              <th data-key="name">文件 / 规格 <span class="sort">↕</span></th>
+              <th data-key="group">类别 <span class="sort">↕</span></th>
+              <th data-key="size" class="num">体积 <span class="sort">↕</span></th>
+              <th data-key="ready" class="num">首屏 ms <span class="sort">↕</span></th>
+              <th data-key="ws" class="num">常驻 MB <span class="sort">↕</span></th>
+              <th data-key="peak" class="num">峰值 MB <span class="sort">↕</span></th>
+              <th data-key="thumb" class="num">缩略图 ms <span class="sort">↕</span></th>
+              <th>状态</th>
+            </tr>
+          </thead>
+          <tbody id="table-body"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===== 关键发现 ===== -->
+  <section id="findings" class="section">
+    <div class="sec-head">
+      <div>
+        <h2 class="sec-title"><span>05</span>关键发现</h2>
+        <p class="sec-sub">从数据里读出的五件事。</p>
+      </div>
+    </div>
+    <div class="findings">
+      <div class="card finding a">
+        <div class="accent"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L4.5 13.5H11L10 22l8.5-11.5H12L13 2z"/></svg></div>
+        <div class="f-no">01 · TIFF STREAMING</div>
+        <h3>1.36 GB 的 TIFF，0.91 秒打开</h3>
+        <p>5 个大型 TIFF 平均首屏 <b>861 ms</b>，比全部样本平均 <b>1020 ms</b> 还快。流式区域解码让 Apple A4.tif 的常驻内存保持在 <b>97.9 MB</b>，加载峰值仅 381 MB，拖到 1:1 也是按需读区。</p>
+      </div>
+      <div class="card finding b">
+        <div class="accent"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6.5c0-1.1.9-2 2-2h12a2 2 0 012 2v11a2 2 0 01-2 2H6a2 2 0 01-2-2v-11z"/><path d="M8 10h8M8 14h5"/></svg></div>
+        <div class="f-no">02 · DOCUMENTS &amp; DESIGN</div>
+        <h3>超大文档与设计稿依然从容</h3>
+        <p>8138 页、443 MB 的 A320 手册首屏 <b>1.62 s</b>、常驻 <b>102 MB</b>；592 MB 的 big_test.psd 首屏 <b>1.52 s</b>、常驻 <b>162 MB</b>。PDF 页面按显示尺寸光栅化，PSD 直接跳过图层流式读取。</p>
+      </div>
+      <div class="card finding c">
+        <div class="accent"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></div>
+        <div class="f-no">03 · BOTTLENECKS</div>
+        <h3>真正的耗时瓶颈：超高像素解码</h3>
+        <p><b>1 (13).jpg</b> 是唯一超过 1.9 s 的样本，缩略图同样要 <b>1.59 s</b>（101.8 MP 全图解码）。41 MB 的 ARW 首屏 <b>1.89 s</b>、峰值 <b>372 MB</b>、缩略图 <b>523 ms</b>；复杂矢量 SVG 首次光栅化 <b>1.77 s</b>。</p>
+      </div>
+      <div class="card finding d">
+        <div class="accent"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/></svg></div>
+        <div class="f-no">04 · THUMBNAILS</div>
+        <h3>缩略图：29 / 29 通过，TIFF 仅约 50 ms</h3>
+        <p>平均缩略图耗时 <b>211 ms</b>。所有 TIFF 缩略图都在 <b>50–55 ms</b>；EMF 约 <b>61 ms</b>；大多数格式低于 <b>250 ms</b>。只有 101.8 MP 的 JPG 需要 1.59 s——也是后续最值得优化的点。</p>
+      </div>
+    </div>
+    <div class="card method">
+      <div>
+        <h3>测试方法</h3>
+        <ul>
+          <li>所有样本通过命令行启动同一个 Release 构建，测量从进程启动到窗口内容稳定（与最终帧一致，容差 2.2/255）的时间，包含进程启动与窗口创建开销。</li>
+          <li>常驻与峰值内存取该次启动进程的 Working Set / Peak Working Set；峰值内存可能包含加载瞬间的临时缓冲与 GPU 纹理。</li>
+          <li>缩略图耗时为 <code>Velo --thumb &lt;输入&gt; &lt;输出&gt; 256</code> 连续 3 次的中位数，包含每次独立的进程启动时间。</li>
+          <li>测试机处于热缓存状态，每个样本单次启动测试；屏幕采样间隔约 50 ms，因此首屏耗时存在约 ±50 ms 的采样误差。</li>
+          <li>样本覆盖真实大图（芯片显微 TIFF / ARW / 超高像素 JPG）、已有格式测试集与 4K 合成图；仅代表本机环境下的相对表现。</li>
+        </ul>
+      </div>
+      <div class="env">
+        <div><span>处理器</span><span>Intel Core i7-8700K · 6C / 12T</span></div>
+        <div><span>内存</span><span>64 GB</span></div>
+        <div><span>操作系统</span><span>Windows 11 专业版 · 10.0.26200</span></div>
+        <div><span>应用版本</span><span>Velo 0.1.1 (Release)</span></div>
+        <div><span>测试日期</span><span>2026-12-17</span></div>
+        <div><span>样本规模</span><span>29 个样本 · 19 种格式 · 5 类</span></div>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    <span><b>Velo Performance Lab</b> · 效率测评报告</span>
+    <span>数据来自本机 Release 构建实测 · 2026-12-17</span>
+  </footer>
+</main>
+
+<script>
+const DATA = [{"id":"jpg_exif","group":"常规光栅","name":"带 EXIF 样张","format":"JPG","size":0.02,"meta":"900 × 600","ready":979.2,"win":512.1,"ws":61.4,"peak":66.2,"thumb":49.3,"ok":true},{"id":"jpg_4k","group":"常规光栅","name":"4K 合成图","format":"JPG","size":0.38,"meta":"3840 × 2160","ready":785.7,"win":470.4,"ws":176.7,"peak":211.8,"thumb":95.9,"ok":true},{"id":"jpg_11k","group":"大图压力","name":"1 (13).jpg","format":"JPG","size":70.86,"meta":"11648 × 8736 · 101.8MP","ready":1903.9,"win":530.2,"ws":159.5,"peak":229.7,"thumb":1588.6,"ok":true},{"id":"jpg_165mp","group":"大图压力","name":"Apple A17Pro","format":"JPG","size":283.19,"meta":"15878 × 10407 · 165.2MP","ready":1262.5,"win":516.1,"ws":102.1,"peak":340.2,"thumb":1502.8,"ok":true},{"id":"png_24mp","group":"常规光栅","name":"大图测试.png","format":"PNG","size":2.29,"meta":"6000 × 4000","ready":784.5,"win":467.1,"ws":85.7,"peak":85.7,"thumb":170.6,"ok":true},{"id":"webp_4k","group":"常规光栅","name":"4K WebP","format":"WebP","size":0.15,"meta":"3840 × 2160","ready":918.6,"win":481.0,"ws":153.5,"peak":190.8,"thumb":237.5,"ok":true},{"id":"bmp_4k","group":"常规光栅","name":"4K BMP","format":"BMP","size":23.73,"meta":"3840 × 2160","ready":852.6,"win":498.6,"ws":177.8,"peak":210.8,"thumb":110.1,"ok":true},{"id":"gif_1080","group":"常规光栅","name":"1080P GIF","format":"GIF","size":0.25,"meta":"1920 × 1080","ready":779.6,"win":464.6,"ws":129.1,"peak":170.6,"thumb":64.0,"ok":true},{"id":"eps","group":"矢量 / 文档","name":"矢量测试 EPS","format":"EPS","size":0.0,"meta":"矢量","ready":695.3,"win":479.7,"ws":76.3,"peak":80.6,"thumb":74.9,"ok":true},{"id":"ai","group":"矢量 / 文档","name":"AI 传统测试","format":"AI","size":0.0,"meta":"矢量","ready":713.9,"win":486.6,"ws":92.8,"peak":97.2,"thumb":70.6,"ok":true},{"id":"emf","group":"矢量 / 文档","name":"EMF 矢量图","format":"EMF","size":0.0,"meta":"636 × 474","ready":1341.8,"win":511.8,"ws":108.5,"peak":127.5,"thumb":60.6,"ok":true},{"id":"pdf_multi","group":"矢量 / 文档","name":"多页测试.pdf","format":"PDF","size":0.01,"meta":"多页 · 10KB","ready":714.6,"win":479.5,"ws":90.0,"peak":96.3,"thumb":55.1,"ok":true},{"id":"pdf_book","group":"矢量 / 文档","name":"JavaScript 高级程序设计","format":"PDF","size":7.62,"meta":"7.6MB","ready":797.2,"win":482.7,"ws":107.2,"peak":111.7,"thumb":56.5,"ok":true},{"id":"pdf_a320","group":"大图压力","name":"A320 机组操作手册","format":"PDF","size":443.23,"meta":"8138 页 · 443MB","ready":1616.6,"win":478.6,"ws":102.1,"peak":118.8,"thumb":73.3,"ok":true},{"id":"psd_small","group":"设计 / 相机 RAW","name":"格式测试 PSD","format":"PSD","size":0.24,"meta":"500 × 500","ready":806.6,"win":495.3,"ws":58.8,"peak":61.7,"thumb":54.2,"ok":true},{"id":"psd_big","group":"大图压力","name":"big_test.psd","format":"PSD","size":592.0,"meta":"592MB","ready":1521.7,"win":480.7,"ws":162.0,"peak":162.4,"thumb":58.4,"ok":true},{"id":"dng","group":"设计 / 相机 RAW","name":"DNG（CR2 式）","format":"DNG","size":2.37,"meta":"256 × 171","ready":1054.6,"win":499.4,"ws":155.1,"peak":165.1,"thumb":161.2,"ok":true},{"id":"arw","group":"设计 / 相机 RAW","name":"Sony ARW","format":"ARW","size":41.19,"meta":"7008 × 4672","ready":1885.7,"win":484.6,"ws":363.3,"peak":372.0,"thumb":523.2,"ok":true},{"id":"tif_cpu","group":"大图压力","name":"AMD Ryzen CPU.tif","format":"TIFF","size":122.07,"meta":"8257 × 5140 · 122MB","ready":788.6,"win":469.5,"ws":84.4,"peak":84.5,"thumb":50.2,"ok":true},{"id":"tif_4090","group":"大图压力","name":"Nvidia RTX 4090.tif","format":"TIFF","size":140.82,"meta":"6674 × 7340 · 141MB","ready":877.3,"win":464.2,"ws":94.8,"peak":95.1,"thumb":53.2,"ok":true},{"id":"tif_io","group":"大图压力","name":"AMD Ryzen IO.tif","format":"TIFF","size":520.67,"meta":"15192 × 11963 · 521MB","ready":917.2,"win":482.7,"ws":91.2,"peak":373.9,"thumb":52.1,"ok":true},{"id":"tif_3090","group":"大图压力","name":"Nvidia RTX 3090.tif","format":"TIFF","size":626.27,"meta":"14550 × 15027 · 626MB","ready":813.7,"win":466.7,"ws":97.9,"peak":97.9,"thumb":55.5,"ok":true},{"id":"tif_a4","group":"大图压力","name":"Apple A4.tif","format":"TIFF","size":1360.98,"meta":"19234 × 18930 · 1361MB","ready":909.8,"win":480.3,"ws":97.9,"peak":381.0,"thumb":53.1,"ok":true},{"id":"heic","group":"新格式 / 兼容","name":"HEIC 样张","format":"HEIC","size":0.68,"meta":"0.68MB","ready":889.2,"win":462.8,"ws":68.4,"peak":77.1,"thumb":121.4,"ok":true},{"id":"avif","group":"新格式 / 兼容","name":"AVIF 样张","format":"AVIF","size":0.0,"meta":"640 × 420","ready":867.9,"win":550.9,"ws":63.3,"peak":71.1,"thumb":79.2,"ok":true},{"id":"jxl","group":"新格式 / 兼容","name":"JPEG XL 样张","format":"JPEG XL","size":0.36,"meta":"0.36MB","ready":914.8,"win":487.9,"ws":80.5,"peak":91.9,"thumb":99.4,"ok":true},{"id":"tga","group":"新格式 / 兼容","name":"TGA 样张","format":"TGA","size":0.01,"meta":"64 × 48","ready":720.1,"win":495.3,"ws":62.7,"peak":70.1,"thumb":45.6,"ok":true},{"id":"qoi","group":"新格式 / 兼容","name":"QOI 样张","format":"QOI","size":0.01,"meta":"64 × 48","ready":700.4,"win":483.0,"ws":57.2,"peak":58.7,"thumb":45.3,"ok":true},{"id":"svg","group":"矢量 / 文档","name":"复杂 SVG（200+ 图元）","format":"SVG","size":0.02,"meta":"1920 × 1080","ready":1766.3,"win":484.5,"ws":130.2,"peak":130.3,"thumb":460.1,"ok":true}];
+const GROUPS = ['大图压力','常规光栅','矢量 / 文档','设计 / 相机 RAW','新格式 / 兼容'];
+const GROUP_COLOR = {
+  '大图压力':'#4f6ef7',
+  '常规光栅':'#10b5a5',
+  '矢量 / 文档':'#f59e0b',
+  '设计 / 相机 RAW':'#ec4899',
+  '新格式 / 兼容':'#8b5cf6'
+};
+const $ = (s, el = document) => el.querySelector(s);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmt = (v, d = 0) => Number(v).toLocaleString('zh-CN', {minimumFractionDigits:d, maximumFractionDigits:d});
+const sizeLabel = v => v >= 1 ? fmt(v, v >= 100 ? 0 : 1) + ' MB' : fmt(v * 1024, v < 0.1 ? 0 : 1) + ' KB';
+const hexA = (hex, a) => { const n = parseInt(hex.slice(1), 16); return `rgba(${n>>16&255},${n>>8&255},${n&255},${a})`; };
+
+/* ---------- bar chart ---------- */
+let activeGroup = '全部';
+function renderBarFilters() {
+  const box = $('#bar-filters');
+  const items = ['全部', ...GROUPS];
+  box.innerHTML = items.map(g => {
+    const count = g === '全部' ? DATA.length : DATA.filter(d => d.group === g).length;
+    const dot = g === '全部' ? '<i style="background:#9aa1b4"></i>' : `<i style="background:${GROUP_COLOR[g]}"></i>`;
+    return `<button class="fbtn ${activeGroup === g ? 'active' : ''}" data-g="${esc(g)}">${dot}${esc(g)} <span style="opacity:.55;font-family:var(--mono);font-size:10px">${count}</span></button>`;
+  }).join('');
+  box.querySelectorAll('.fbtn').forEach(b => b.onclick = () => { activeGroup = b.dataset.g; renderBarFilters(); renderBars(); });
+}
+function renderBars() {
+  const rows = DATA.filter(d => activeGroup === '全部' || d.group === activeGroup).slice().sort((a,b) => b.ready - a.ready);
+  const max = 2000;
+  $('#barlist').innerHTML = rows.map(d => {
+    const c = GROUP_COLOR[d.group];
+    return `<div class="brow" title="${esc(d.name)} · ${esc(d.group)} · ${sizeLabel(d.size)} · 首屏 ${fmt(d.ready)} ms">
+      <div class="bname"><span class="fmt">${esc(d.format)}</span><span class="nm">${esc(d.name)}</span></div>
+      <div class="btrack"><div class="bfill" style="width:${Math.max(5, d.ready / max * 100).toFixed(2)}%;background:linear-gradient(90deg,${hexA(c,.72)},${c})"></div></div>
+      <div class="bval">${fmt(d.ready)} <small>ms · ${sizeLabel(d.size)}</small></div>
+    </div>`;
+  }).join('');
+}
+
+/* ---------- scatter ---------- */
+const LABELS = {
+  tif_a4: {dx: -8, dy: 15, anchor:'end', text:'Apple A4.tif · 1.36 GB'},
+  jpg_11k:{dx: -10, dy: -8, anchor:'end', text:'1 (13).jpg · 1.90 s'},
+  svg:    {dx: 10, dy: -8, anchor:'start', text:'复杂 SVG · 1.77 s'},
+  pdf_a320:{dx: 10, dy: 14, anchor:'start', text:'A320 PDF · 8138 页'},
+  psd_big:{dx: -10, dy: 15, anchor:'end', text:'big_test.psd · 592 MB'},
+  arw:    {dx: 10, dy: 4, anchor:'start', text:'Sony ARW · 1.89 s'},
+  jpg_165mp:{dx: 8, dy: -8, anchor:'start', text:'A17Pro · 165 MP'}
+};
+function renderScatter() {
+  const svg = $('#scatter');
+  const W = 860, H = 430, L = 54, R = 22, T = 18, B = 46;
+  const pw = W - L - R, ph = H - T - B;
+  const xmin = Math.log10(0.01), xmax = Math.log10(1600);
+  const ymin = 600, ymax = 2000;
+  const X = v => L + (Math.log10(Math.max(v, 0.01)) - xmin) / (xmax - xmin) * pw;
+  const Y = v => T + (1 - (v - ymin) / (ymax - ymin)) * ph;
+  let s = '';
+  // horizontal grid
+  [600, 900, 1200, 1500, 1800].forEach(v => {
+    const y = Y(v).toFixed(1);
+    s += `<line class="grid" x1="${L}" y1="${y}" x2="${W-R}" y2="${y}"/>`;
+    s += `<text class="axis" x="${L-10}" y="${(+y+3.5)}" text-anchor="end">${v}</text>`;
+  });
+  // vertical grid (log ticks)
+  const xt = [[0.01,'10 KB'],[0.1,'100 KB'],[1,'1 MB'],[10,'10 MB'],[100,'100 MB'],[1000,'1 GB']];
+  xt.forEach(([v, lab]) => {
+    const x = X(v).toFixed(1);
+    s += `<line class="grid" x1="${x}" y1="${T}" x2="${x}" y2="${H-B}"/>`;
+    s += `<text class="axis" x="${x}" y="${H-B+18}" text-anchor="middle">${lab}</text>`;
+  });
+  s += `<text class="axis-title" x="${L}" y="${T-2}">首屏耗时 (ms)</text>`;
+  s += `<text class="axis-title" x="${W-R}" y="${H-8}" text-anchor="end">文件体积（对数刻度）</text>`;
+  // dots
+  DATA.forEach(d => {
+    const x = X(d.size), y = Y(d.ready), c = GROUP_COLOR[d.group];
+    const r = 4.2 + Math.min(7.5, Math.sqrt(d.peak) / 3.8);
+    s += `<circle class="dot" data-id="${esc(d.id)}" cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${r.toFixed(1)}" fill="${hexA(c,.82)}" stroke="${c}" stroke-width="1.5"/>`;
+  });
+  // selected labels
+  Object.entries(LABELS).forEach(([id, cfg]) => {
+    const d = DATA.find(v => v.id === id); if (!d) return;
+    const x = X(d.size), y = Y(d.ready);
+    const tx = x + cfg.dx;
+    s += `<text class="pt-label" x="${tx.toFixed(1)}" y="${(y + cfg.dy).toFixed(1)}" text-anchor="${cfg.anchor}">${esc(cfg.text)}</text>`;
+  });
+  svg.innerHTML = s;
+  const tip = $('#scatter-tip');
+  const host = svg.parentElement;
+  svg.querySelectorAll('.dot').forEach(el => {
+    const d = DATA.find(v => v.id === el.dataset.id);
+    el.addEventListener('mouseenter', () => {
+      tip.innerHTML = `<b>${esc(d.name)}</b>
+        <div class="tiprow"><span>格式 / 类别</span><span>${esc(d.format)} · ${esc(d.group)}</span></div>
+        <div class="tiprow"><span>规格</span><span>${esc(d.meta)}</span></div>
+        <div class="tiprow"><span>体积</span><span>${sizeLabel(d.size)}</span></div>
+        <div class="tiprow"><span>首屏</span><span>${fmt(d.ready)} ms</span></div>
+        <div class="tiprow"><span>峰值 / 常驻</span><span>${fmt(d.peak,1)} / ${fmt(d.ws,1)} MB</span></div>
+        <div class="tiprow"><span>缩略图</span><span>${fmt(d.thumb,1)} ms</span></div>`;
+      tip.style.opacity = '1';
+    });
+    el.addEventListener('mousemove', ev => {
+      const r = host.getBoundingClientRect();
+      let x = ev.clientX - r.left + 14, y = ev.clientY - r.top + 14;
+      if (x + 230 > r.width) x = ev.clientX - r.left - 230;
+      if (y + 160 > r.height) y = ev.clientY - r.top - 150;
+      tip.style.left = Math.max(4, x) + 'px'; tip.style.top = Math.max(4, y) + 'px';
+    });
+    el.addEventListener('mouseleave', () => tip.style.opacity = '0');
+  });
+}
+
+/* ---------- category cards ---------- */
+function renderCats() {
+  const maxTime = 1300;
+  $('#cat-list').innerHTML = GROUPS.map(g => {
+    const rows = DATA.filter(d => d.group === g);
+    const avgT = rows.reduce((s,d) => s + d.ready, 0) / rows.length;
+    const avgP = rows.reduce((s,d) => s + d.peak, 0) / rows.length;
+    const avgU = rows.reduce((s,d) => s + d.thumb, 0) / rows.length;
+    const c = GROUP_COLOR[g];
+    return `<div class="cat-item">
+      <div class="cat-top"><span class="cat-name"><i style="background:${c}"></i>${esc(g)}<span class="cat-count">${rows.length} 个样本</span></span><span class="cat-time">${fmt(avgT)} ms</span></div>
+      <div class="cat-bar"><i style="width:${Math.min(100, avgT / maxTime * 100).toFixed(1)}%;background:${c}"></i></div>
+      <div class="cat-meta"><span>峰值均值 ${fmt(avgP)} MB</span><span>缩略图均值 ${fmt(avgU)} ms</span></div>
+    </div>`;
+  }).join('');
+}
+
+/* ---------- memory ---------- */
+function renderMem() {
+  const rows = DATA.slice().sort((a,b) => b.peak - a.peak).slice(0, 10);
+  const max = 400;
+  $('#memlist').innerHTML = rows.map(d => {
+    const c = GROUP_COLOR[d.group];
+    let delta = '';
+    if (d.peak - d.ws > 25) delta = `↓ ${fmt(d.peak - d.ws)} MB`;
+    else delta = '稳定';
+    return `<div class="mem-row">
+      <div class="mem-name"><span class="fmt">${esc(d.format)}</span><span class="nm">${esc(d.name)}</span></div>
+      <div class="mem-bars">
+        <div class="mem-line"><span class="mem-val" style="width:72px"><small>峰值</small> ${fmt(d.peak,1)}</span><div class="m-track"><div class="m-fill" style="width:${Math.min(100, d.peak/max*100).toFixed(1)}%;background:${hexA(c,.32)}"></div></div></div>
+        <div class="mem-line"><span class="mem-val" style="width:72px"><small>常驻</small> ${fmt(d.ws,1)}</span><div class="m-track"><div class="m-fill" style="width:${Math.min(100, d.ws/max*100).toFixed(1)}%;background:${c}"></div></div></div>
+      </div>
+      <div class="delta">${delta}</div>
+    </div>`;
+  }).join('');
+}
+
+/* ---------- table ---------- */
+let sortKey = 'ready', sortDir = -1, searchTerm = '';
+function renderTable() {
+  const q = searchTerm.trim().toLowerCase();
+  let rows = DATA.filter(d => !q || (d.name + ' ' + d.format + ' ' + d.group + ' ' + d.meta).toLowerCase().includes(q));
+  rows.sort((a,b) => {
+    let av = a[sortKey], bv = b[sortKey];
+    if (typeof av === 'string') return av.localeCompare(bv, 'zh-CN') * sortDir;
+    return (av - bv) * sortDir;
+  });
+  $('#table-count').textContent = `显示 ${rows.length} / ${DATA.length} 条样本`;
+  document.querySelectorAll('#data-table thead th').forEach(th => {
+    th.classList.remove('asc','desc');
+    if (th.dataset.key === sortKey) { th.classList.add(sortDir > 0 ? 'asc' : 'desc'); th.querySelector('.sort').textContent = sortDir > 0 ? '↑' : '↓'; }
+    else if (th.querySelector('.sort')) th.querySelector('.sort').textContent = '↕';
+  });
+  $('#table-body').innerHTML = rows.length ? rows.map(d => {
+    const c = GROUP_COLOR[d.group];
+    return `<tr>
+      <td class="file-cell"><div class="fname">${esc(d.name)}</div><div class="fmeta"><span class="fmt">${esc(d.format)}</span><span>${esc(d.meta)}</span></div></td>
+      <td><span class="cat-pill"><i style="background:${c}"></i>${esc(d.group)}</span></td>
+      <td class="num">${sizeLabel(d.size)}</td>
+      <td class="num" style="color:${d.ready > 1500 ? '#c2410c' : d.ready > 1000 ? '#3f4f86' : 'var(--ink)'}">${fmt(d.ready)}</td>
+      <td class="num">${fmt(d.ws,1)}</td>
+      <td class="num">${fmt(d.peak,1)}</td>
+      <td class="num">${fmt(d.thumb,1)}</td>
+      <td><span class="pill">通过</span></td>
+    </tr>`;
+  }).join('') : `<tr><td colspan="8"><div class="empty">没有匹配的样本，换个关键词试试。</div></td></tr>`;
+}
+document.querySelectorAll('#data-table thead th').forEach(th => {
+  th.onclick = () => {
+    const k = th.dataset.key;
+    if (sortKey === k) sortDir *= -1; else { sortKey = k; sortDir = (k === 'name' || k === 'group') ? 1 : -1; }
+    renderTable();
+  };
+});
+$('#table-search').addEventListener('input', e => { searchTerm = e.target.value; renderTable(); });
+
+/* ---------- boot ---------- */
+renderBarFilters();
+renderBars();
+renderScatter();
+renderCats();
+renderMem();
+renderTable();
+</script>
+</body>
+</html>

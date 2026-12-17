@@ -172,6 +172,10 @@ Root: HKCU; Subkey: "Software\Classes\.svgz"; ValueType: string; ValueName: ""; 
 Root: HKCU; Subkey: "Software\Classes\.svgz\OpenWithProgids"; ValueType: none; ValueName: "Velo.Image"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc
 Root: HKCU; Subkey: "Software\Classes\Applications\Velo.exe\SupportedTypes"; ValueType: string; ValueName: ".svgz"; ValueData: ""; Tasks: fileassoc
 Root: HKCU; Subkey: "Software\Classes\.svgz\ShellEx\{{e357fccd-a995-4576-b01f-234630154e96}"; ValueType: string; ValueName: ""; ValueData: "{{A7D3B5F0-9C6E-4E3D-8A65-1F2C3D4E5F60}"; Flags: uninsdeletekey; Tasks: fileassoc
+Root: HKCU; Subkey: "Software\Classes\.emf"; ValueType: string; ValueName: ""; ValueData: "Velo.Image"; Flags: uninsdeletevalue; Tasks: fileassoc
+Root: HKCU; Subkey: "Software\Classes\.emf\OpenWithProgids"; ValueType: none; ValueName: "Velo.Image"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc
+Root: HKCU; Subkey: "Software\Classes\Applications\Velo.exe\SupportedTypes"; ValueType: string; ValueName: ".emf"; ValueData: ""; Tasks: fileassoc
+Root: HKCU; Subkey: "Software\Classes\.emf\ShellEx\{{e357fccd-a995-4576-b01f-234630154e96}"; ValueType: string; ValueName: ""; ValueData: "{{A7D3B5F0-9C6E-4E3D-8A65-1F2C3D4E5F60}"; Flags: uninsdeletekey; Tasks: fileassoc
 Root: HKCU; Subkey: "Software\Classes\.heic"; ValueType: string; ValueName: ""; ValueData: "Velo.Image"; Flags: uninsdeletevalue; Tasks: fileassoc
 Root: HKCU; Subkey: "Software\Classes\.heic\OpenWithProgids"; ValueType: none; ValueName: "Velo.Image"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc
 Root: HKCU; Subkey: "Software\Classes\Applications\Velo.exe\SupportedTypes"; ValueType: string; ValueName: ".heic"; ValueData: ""; Tasks: fileassoc

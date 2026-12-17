@@ -13,6 +13,7 @@ mod pdf;
 mod print;
 mod settings;
 mod theme;
+mod tiff;
 mod tiled;
 mod update;
 mod viewer;

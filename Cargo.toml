@@ -25,7 +25,7 @@ jxl-image-rs-integration = "0.8"
 pdfium-render = "0.9"
 stet = { version = "0.13", default-features = false, features = ["render"] }
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Networking_WinHttp", "Win32_UI_Controls_Dialogs", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Memory", "Win32_Storage_Xps"] }
-windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Imaging", "Win32_System_Com"] }
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Imaging", "Win32_Graphics_GdiPlus", "Win32_System_Com"] }
 png = "0.18"
 serde_json = "1"
 sha2 = "0.10"

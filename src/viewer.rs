@@ -7,7 +7,7 @@ use gpui::{Image, ImageFormat};
 
 pub const EXTS: &[&str] = &[
     "png", "jpg", "jpeg", "jpe", "jfif", "webp", "gif", "bmp", "ico", "tif", "tiff", "tga", "pnm", "ppm", "pgm",
-    "pbm", "qoi", "dds", "hdr", "exr", "ff", "svg", "svgz",
+    "pbm", "qoi", "dds", "hdr", "exr", "ff", "svg", "svgz", "emf",
     // 新一代格式
     "heic", "heif", "avif", "avifs", "jxl",
     // 工程文件（合成图预览）
@@ -108,9 +108,218 @@ impl EpsDoc {
     }
 }
 
+/// Windows 增强型图元文件（EMF）：GDI+ 直接矢量重绘，不依赖外部组件
+pub struct EmfDoc {
+    path: PathBuf,
+    /// GDI+ 给出的边界框 (x, y, width, height) 与单位（通常为像素）
+    bounds: (f32, f32, f32, f32),
+    unit: i32,
+}
+
+static GDIPLUS_TOKEN: OnceLock<usize> = OnceLock::new();
+static GDIPLUS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn gdiplus_init() -> Result<(), String> {
+    if GDIPLUS_TOKEN.get().is_some() {
+        return Ok(());
+    }
+    let _g = GDIPLUS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if GDIPLUS_TOKEN.get().is_some() {
+        return Ok(());
+    }
+    use windows::Win32::Graphics::GdiPlus::{GdiplusStartup, GdiplusStartupInput, GdiplusStartupOutput};
+    unsafe {
+        let mut token = 0usize;
+        let input = GdiplusStartupInput {
+            GdiplusVersion: 1,
+            DebugEventCallback: 0,
+            SuppressBackgroundThread: false.into(),
+            SuppressExternalCodecs: false.into(),
+        };
+        let mut output = GdiplusStartupOutput::default();
+        let st = GdiplusStartup(&mut token, &input, &mut output);
+        if st.0 != 0 {
+            return Err(format!("GDI+ 初始化失败（状态 {}）", st.0));
+        }
+        let _ = GDIPLUS_TOKEN.set(token);
+    }
+    Ok(())
+}
+
+fn wide_path(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+}
+
+impl EmfDoc {
+    fn open(path: &Path) -> Result<Self, String> {
+        gdiplus_init()?;
+        use windows::core::PCWSTR;
+        use windows::Win32::Graphics::GdiPlus::{
+            GdipDisposeImage, GdipGetImageBounds, GdipLoadImageFromFile, GpImage, RectF, Unit,
+        };
+        let wide = wide_path(path);
+        unsafe {
+            let mut image: *mut GpImage = std::ptr::null_mut();
+            let st = GdipLoadImageFromFile(PCWSTR(wide.as_ptr()), &mut image);
+            if st.0 != 0 || image.is_null() {
+                return Err(format!("EMF 打开失败（状态 {}）", st.0));
+            }
+            let mut b = RectF::default();
+            let mut unit = Unit(0);
+            let st = GdipGetImageBounds(image, &mut b, &mut unit);
+            let _ = GdipDisposeImage(image);
+            if st.0 != 0 {
+                return Err(format!("EMF 边界读取失败（状态 {}）", st.0));
+            }
+            if !(b.Width > 0.0 && b.Height > 0.0) {
+                return Err("EMF 尺寸无效".to_string());
+            }
+            Ok(Self {
+                path: path.to_path_buf(),
+                bounds: (b.X, b.Y, b.Width, b.Height),
+                unit: unit.0,
+            })
+        }
+    }
+
+    /// 逻辑尺寸（按 96 DPI 换算出像素）
+    fn logical_size(&self) -> (u32, u32) {
+        let k = match self.unit {
+            3 => 96.0 / 72.0,     // UnitPoint
+            4 => 96.0,            // UnitInch
+            6 => 96.0 / 25.4,     // UnitMillimeter
+            5 => 300.0 / 96.0,    // UnitDocument（常见 300 DPI）
+            _ => 1.0,             // UnitPixel / UnitDisplay / UnitWorld
+        };
+        let w = (self.bounds.2 * k).round().max(1.0) as u32;
+        let h = (self.bounds.3 * k).round().max(1.0) as u32;
+        (w, h)
+    }
+
+    fn render_frac(
+        &self,
+        u0: f32,
+        v0: f32,
+        u1: f32,
+        v1: f32,
+        out_w: u32,
+        out_h: u32,
+    ) -> Result<image::RgbaImage, String> {
+        gdiplus_init()?;
+        use windows::core::PCWSTR;
+        use windows::Win32::Graphics::GdiPlus::{
+            BitmapData, CompositingQualityHighQuality, FlushIntentionSync, GdipBitmapLockBits,
+            GdipBitmapUnlockBits, GdipCreateBitmapFromScan0, GdipDeleteGraphics,
+            GdipDisposeImage, GdipDrawImageRectRect, GdipFlush, GdipGetImageGraphicsContext,
+            GdipGraphicsClear, GdipLoadImageFromFile, GdipSetCompositingQuality,
+            GdipSetInterpolationMode, GdipSetPixelOffsetMode, GdipSetSmoothingMode, GpBitmap,
+            GpGraphics, GpImage, InterpolationModeHighQualityBicubic, PixelOffsetModeHighQuality,
+            Rect, SmoothingModeAntiAlias, Unit,
+        };
+        let out_w = out_w.max(1);
+        let out_h = out_h.max(1);
+        if out_w > 16384 || out_h > 16384 {
+            return Err("EMF 局部渲染尺寸过大".to_string());
+        }
+        let (bx, by, bw, bh) = self.bounds;
+        let sx = bx + u0 * bw;
+        let sy = by + v0 * bh;
+        let sw = ((u1 - u0) * bw).max(1e-4);
+        let sh = ((v1 - v0) * bh).max(1e-4);
+        let unit = Unit(self.unit);
+        let wide = wide_path(&self.path);
+        unsafe {
+            let mut image: *mut GpImage = std::ptr::null_mut();
+            let st = GdipLoadImageFromFile(PCWSTR(wide.as_ptr()), &mut image);
+            if st.0 != 0 || image.is_null() {
+                return Err(format!("EMF 打开失败（状态 {}）", st.0));
+            }
+            let mut bmp: *mut GpBitmap = std::ptr::null_mut();
+            // PixelFormat32bppARGB = 0x0026200A
+            let st = GdipCreateBitmapFromScan0(
+                out_w as i32,
+                out_h as i32,
+                0,
+                0x0026200A,
+                None,
+                &mut bmp,
+            );
+            if st.0 != 0 || bmp.is_null() {
+                let _ = GdipDisposeImage(image);
+                return Err(format!("EMF 位图创建失败（状态 {}）", st.0));
+            }
+            let mut g: *mut GpGraphics = std::ptr::null_mut();
+            let st = GdipGetImageGraphicsContext(bmp as *mut GpImage, &mut g);
+            if st.0 != 0 || g.is_null() {
+                let _ = GdipDisposeImage(bmp as *mut GpImage);
+                let _ = GdipDisposeImage(image);
+                return Err(format!("EMF 画布创建失败（状态 {}）", st.0));
+            }
+            let _ = GdipGraphicsClear(g, 0x00000000);
+            let _ = GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+            let _ = GdipSetInterpolationMode(g, InterpolationModeHighQualityBicubic);
+            let _ = GdipSetPixelOffsetMode(g, PixelOffsetModeHighQuality);
+            let _ = GdipSetCompositingQuality(g, CompositingQualityHighQuality);
+            let st = GdipDrawImageRectRect(
+                g,
+                image,
+                0.0,
+                0.0,
+                out_w as f32,
+                out_h as f32,
+                sx,
+                sy,
+                sw,
+                sh,
+                unit,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+            );
+            let _ = GdipFlush(g, FlushIntentionSync);
+            let _ = GdipDeleteGraphics(g);
+            if st.0 != 0 {
+                let _ = GdipDisposeImage(bmp as *mut GpImage);
+                let _ = GdipDisposeImage(image);
+                return Err(format!("EMF 绘制失败（状态 {}）", st.0));
+            }
+            let rect = Rect {
+                X: 0,
+                Y: 0,
+                Width: out_w as i32,
+                Height: out_h as i32,
+            };
+            let mut data = BitmapData::default();
+            let st = GdipBitmapLockBits(bmp, &rect, 1 /* ImageLockModeRead */, 0x0026200A, &mut data);
+            if st.0 != 0 || data.Scan0.is_null() {
+                let _ = GdipDisposeImage(bmp as *mut GpImage);
+                let _ = GdipDisposeImage(image);
+                return Err(format!("EMF 像素读取失败（状态 {}）", st.0));
+            }
+            let mut out = vec![0u8; out_w as usize * out_h as usize * 4];
+            for y in 0..out_h as usize {
+                let src = (data.Scan0 as *const u8).offset(y as isize * data.Stride as isize);
+                let dst = &mut out[y * out_w as usize * 4..(y + 1) * out_w as usize * 4];
+                std::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), dst.len());
+            }
+            let _ = GdipBitmapUnlockBits(bmp, &mut data);
+            let _ = GdipDisposeImage(bmp as *mut GpImage);
+            let _ = GdipDisposeImage(image);
+            // GDI+ 32bppARGB 在内存里是 B,G,R,A，转成统一的 RGBA
+            for p in out.chunks_exact_mut(4) {
+                p.swap(0, 2);
+            }
+            image::RgbaImage::from_raw(out_w, out_h, out)
+                .ok_or_else(|| "EMF 渲染尺寸不匹配".to_string())
+        }
+    }
+}
+
 enum VectorBackend {
     Svg(Arc<resvg::usvg::Tree>),
     Eps(Arc<EpsDoc>),
+    Emf(Arc<EmfDoc>),
 }
 
 /// 矢量源文件（SVG / EPS / 传统 AI）：放大超过初始位图分辨率后，
@@ -139,6 +348,7 @@ impl VectorSource {
         let out_h = out_h.max(1);
         match &self.backend {
             VectorBackend::Eps(doc) => doc.render_frac(u0, v0, u1, v1, out_w, out_h),
+            VectorBackend::Emf(doc) => doc.render_frac(u0, v0, u1, v1, out_w, out_h),
             VectorBackend::Svg(tree) => {
                 let size = tree.size();
                 let lw = size.width();
@@ -426,29 +636,144 @@ fn standard_pair(raw: Vec<u8>, byte_len: u64, ext: &str) -> Result<(Loaded, Stat
 /// 大图（超大 JPG / PNG）分块渲染载入：只生成低清概览并返回分块渲染源，
 /// 后续只按视口解码可见区域，避免把上亿像素整张展开成 RGBA 常驻内存。
 /// 返回 None 表示不适合/不支持分块渲染，调用方回退到普通整图路径。
+/// 读取文件开头的一段字节（只用于解析头部/元数据，不把上 GB 文件整个读进内存）
+fn read_file_prefix(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).map_err(|e| format!("读取失败：{e}"))?;
+    let mut buf = vec![0u8; limit];
+    let mut n = 0;
+    while n < limit {
+        match f.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) => return Err(format!("读取失败：{e}")),
+        }
+    }
+    buf.truncate(n);
+    Ok(buf)
+}
+
 fn try_load_tiled_with_stats(
     path: &Path,
     ext: &str,
 ) -> Option<(Result<Loaded, String>, Option<Stats>, Option<Anim>)> {
-    let raw = std::fs::read(path).ok()?;
-    let byte_len = raw.len() as u64;
+    let byte_len = std::fs::metadata(path).ok()?.len();
+    if ext == "tif" || ext == "tiff" {
+        let info = crate::tiff::probe_file(path).ok()?;
+        let (w, h) = (info.width, info.height);
+        if u64::from(w) * u64::from(h) < crate::tiled::TILED_PIXEL_THRESHOLD {
+            return None;
+        }
+        let src = match crate::tiled::load_source(path, ext, w, h) {
+            Ok(s) => Arc::new(s),
+            Err(_) => return None,
+        };
+        let bits = info.bits_per_sample.first().copied().unwrap_or(8);
+        let spp = info.samples_per_pixel.max(1);
+        let (color, has_alpha) = match (info.photometric, spp) {
+            (2, 3) => ("RGB", false),
+            (2, 4) => ("RGBA", true),
+            (2, _) => ("RGB", false),
+            (0 | 1, 1) => ("灰度", false),
+            (0 | 1, 2) => ("灰度 + Alpha", true),
+            (3, _) => ("调色板索引", false),
+            (5, _) => ("RGB（CMYK）", false),
+            (6, _) => ("RGB（YCbCr）", false),
+            _ => ("RGB", false),
+        };
+        let mut stats = Stats {
+            bit_depth: bits.min(255) as u8,
+            channels: spp.min(255) as u8,
+            color,
+            has_alpha,
+            dpi: info.dpi,
+            megapixels: (w as f32 * h as f32) / 1_000_000.0,
+            ratio: ratio_text(w, h),
+            hist: [vec![0; HIST_BINS], vec![0; HIST_BINS], vec![0; HIST_BINS]],
+            hist_gray: vec![0; HIST_BINS],
+            hist_max: 0,
+            extra: Vec::new(),
+            is_raw: false,
+        };
+        let mut rgba = src.overview_bgra.clone();
+        for p in rgba.chunks_exact_mut(4) {
+            p.swap(0, 2);
+        }
+        if let Some(buf) = image::RgbaImage::from_raw(src.overview_w, src.overview_h, rgba) {
+            let (hist, hist_gray, hist_max) =
+                histogram_from_image(&image::DynamicImage::ImageRgba8(buf));
+            stats.hist = hist;
+            stats.hist_gray = hist_gray;
+            stats.hist_max = hist_max;
+        }
+        let comp = match info.compression {
+            1 | 0 => "无压缩",
+            5 => "无损 · LZW",
+            7 => "有损 · JPEG",
+            8 | 32946 => "无损 · Deflate",
+            32773 => "无损 · PackBits",
+            2 => "CCITT RLE",
+            _ => "其它",
+        };
+        let icc = if info.icc_profile.is_some() {
+            "ICC 有（分块解码未转换）"
+        } else {
+            "ICC 无"
+        };
+        stats.extra.push((
+            "色彩空间",
+            match info.photometric {
+                5 => format!("CMYK · {icc}"),
+                6 => format!("YCbCr · {icc}"),
+                3 => format!("调色板索引 · {icc}"),
+                _ => format!("sRGB（推定） · {icc}"),
+            },
+        ));
+        stats.extra.push(("压缩", comp.to_string()));
+        stats.extra.push((
+            "渲染",
+            "大图分块按需解码 · 仅保留当前视口像素".to_string(),
+        ));
+        let placeholder = encode_png(&image::RgbaImage::from_pixel(
+            1,
+            1,
+            image::Rgba([0, 0, 0, 0]),
+        ));
+        return Some((
+            Ok(Loaded {
+                image: placeholder,
+                width: w,
+                height: h,
+                bytes: byte_len,
+                format: "TIFF",
+                vector: None,
+                tiled: Some(src),
+            }),
+            Some(stats),
+            None,
+        ));
+    }
+
+    // 大 JPG / PNG 只读文件头一段做统计和 ICC 检查，避免把几百 MB 文件整体读入内存
+    let prefix_len = (byte_len as usize).min(8 * 1024 * 1024);
+    let head = read_file_prefix(path, prefix_len).ok()?;
     // 非 sRGB 的 ICC 需要整图像素做色彩转换，暂不进入分块路径（回退普通路径保持颜色正确）
-    if icc_profile(&raw, ext).is_some_and(|p| p.needs_transform()) {
+    if icc_profile(&head, ext).is_some_and(|p| p.needs_transform()) {
         return None;
     }
-    if ext == "png" && raw.len() > 29 {
+    if ext == "png" && head.len() > 29 {
         // 隔行扫描 PNG 的逐行流式降采样不可用；APNG 动图需要逐帧合成
-        let interlace = raw[28];
-        let has_actl = raw.windows(4).any(|w| w == b"acTL");
+        let interlace = head[28];
+        let has_actl = head.windows(4).any(|w| w == b"acTL");
         if interlace != 0 || has_actl {
             return None;
         }
     }
-    let ((w, h), mut stats) = stats_from_header(&raw, ext)?;
+    let ((w, h), mut stats) = stats_from_header(&head, ext)?;
     if u64::from(w) * u64::from(h) < crate::tiled::TILED_PIXEL_THRESHOLD {
         return None;
     }
-    drop(raw);
+    drop(head);
     let src = match crate::tiled::load_source(path, ext, w, h) {
         Ok(s) => Arc::new(s),
         Err(_) => return None,
@@ -504,6 +829,25 @@ pub fn load_with_stats(path: &Path) -> (Result<Loaded, String>, Option<Stats>, O
     // 不再把整个文件读进内存，也不会解析图层导致大工程文件闪退。
     if is_psd_ext(&ext) {
         return load_psd_with_stats(path);
+    }
+    if ext == "emf" {
+        let byte_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        return (emf_loaded(path, byte_len), None, None);
+    }
+    if ext == "tif" || ext == "tiff" {
+        // 超大 TIFF 走分块渲染失败时，给出明确错误而不是把上 GB 文件交给 GPUI 整图解码后白屏
+        if let Ok(info) = crate::tiff::probe_file(path) {
+            if u64::from(info.width) * u64::from(info.height) >= crate::tiled::TILED_PIXEL_THRESHOLD
+                && crate::tiff::TiffFast::from_info(path, info).is_none()
+            {
+                // 分块路径已在前面尝试过一次，这里不再重复尝试；给出明确错误，避免整图解码白屏
+                return (
+                    Err("该 TIFF 文件过大且使用了暂不支持的压缩/平铺布局，无法整图解码".to_string()),
+                    None,
+                    None,
+                );
+            }
+        }
     }
     let raw = match std::fs::read(path) {
         Ok(r) => r,
@@ -2003,6 +2347,7 @@ fn try_load_psd_tiled_with_stats(
         overview_h: oh,
         overview_img,
         psd: Some(Arc::new(psd)),
+        tiff: None,
     });
     let stats = psd_stats(
         &meta,
@@ -2388,6 +2733,34 @@ fn svg_loaded(raw: &[u8], byte_len: u64, path: &Path) -> Result<Loaded, String> 
         height: lh,
         bytes: byte_len,
         format: fmt,
+        vector: Some(vector),
+        tiled: None,
+    })
+}
+
+// ---------- EMF（Windows 增强型图元文件，GDI+ 矢量渲染） ----------
+
+fn emf_loaded(path: &Path, byte_len: u64) -> Result<Loaded, String> {
+    let doc = Arc::new(EmfDoc::open(path)?);
+    let (lw, lh) = doc.logical_size();
+    let scale = (2400.0 / lw.max(lh) as f32)
+        .min((16_000_000.0f32 / (lw as f32 * lh as f32)).sqrt())
+        .max(0.01);
+    let pw = ((lw as f32 * scale).round() as u32).max(1);
+    let ph = ((lh as f32 * scale).round() as u32).max(1);
+    let buf = doc.render_frac(0.0, 0.0, 1.0, 1.0, pw, ph)?;
+    let vector = Arc::new(VectorSource {
+        backend: VectorBackend::Emf(doc),
+        w: lw as f32,
+        h: lh as f32,
+        base_px: (pw, ph),
+    });
+    Ok(Loaded {
+        image: encode_png(&buf),
+        width: lw,
+        height: lh,
+        bytes: byte_len,
+        format: "EMF",
         vector: Some(vector),
         tiled: None,
     })
@@ -2965,6 +3338,35 @@ pub fn render_thumbnail_rgba(path: &Path, max_px: u32) -> Result<image::RgbaImag
         }
         let rgba = buf.ok_or_else(|| "PSD 缩略图解码失败".to_string())?;
         return Ok(flatten_to_white(&rgba));
+    }
+    // EMF：GDI+ 按目标缩略图尺寸直接矢量光栅化
+    if ext == "emf" {
+        let doc = EmfDoc::open(path)?;
+        let (lw, lh) = doc.logical_size();
+        let scale = max_px as f32 / lw.max(lh) as f32;
+        let w = ((lw as f32 * scale).round() as u32).clamp(1, max_px);
+        let h = ((lh as f32 * scale).round() as u32).clamp(1, max_px);
+        let img = doc.render_frac(0.0, 0.0, 1.0, 1.0, w, h)?;
+        return Ok(flatten_to_white(&img));
+    }
+    // 超大 TIFF：走流式概览，避免把几百 MB / 上 GB 文件整图读入并展开
+    if (ext == "tif" || ext == "tiff") && crate::tiled::is_large_candidate(path) {
+        if let Ok(info) = crate::tiff::probe_file(path) {
+            if let Some(fast) = crate::tiff::TiffFast::from_info(path, info) {
+                let (w, h) = (fast.info.width, fast.info.height);
+                let scale = max_px as f32 / w.max(h) as f32;
+                let tw = ((w as f32 * scale).round() as u32).clamp(1, max_px);
+                let th = ((h as f32 * scale).round() as u32).clamp(1, max_px);
+                let (bgra, ow, oh) = fast.overview(tw, th)?;
+                let mut rgba = bgra;
+                for p in rgba.chunks_exact_mut(4) {
+                    p.swap(0, 2);
+                }
+                let img = image::RgbaImage::from_raw(ow, oh, rgba)
+                    .ok_or_else(|| "TIFF 缩略图尺寸不匹配".to_string())?;
+                return Ok(flatten_to_white(&img));
+            }
+        }
     }
     // SVG / SVGZ：直接按目标缩略图尺寸矢量光栅化（不先渲染大图再缩小）
     if ext == "svg" || ext == "svgz" {

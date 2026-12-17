@@ -91,7 +91,7 @@ pub fn fmt_color(ext: &str) -> Rgba {
         "webp" => rgb(0x4a9eea),
         "gif" => rgb(0xd969c4),
         "bmp" | "tif" | "tiff" => rgb(0x8a8cf0),
-        "svg" => rgb(0x43b581),
+        "svg" | "emf" => rgb(0x43b581),
         "ico" => rgb(0xd9a44a),
         "hdr" | "exr" => rgb(0xe07a5f),
         "avif" => rgb(0x5fb8a6),

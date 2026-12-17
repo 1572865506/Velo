@@ -33,7 +33,7 @@ pub fn next_source_id() -> u64 {
 }
 
 pub fn is_tiled_ext(ext: &str) -> bool {
-    matches!(ext, "jpg" | "jpeg" | "png")
+    matches!(ext, "jpg" | "jpeg" | "png" | "tif" | "tiff")
 }
 
 /// 快速判断某文件是否属于会走分块渲染的大图（只读文件头，不读像素）
@@ -46,11 +46,17 @@ pub fn is_large_candidate(path: &Path) -> bool {
     if !is_tiled_ext(&ext) {
         return false;
     }
-    let Some((w, h)) = image::ImageReader::open(path)
-        .ok()
-        .and_then(|r| r.with_guessed_format().ok())
-        .and_then(|r| r.into_dimensions().ok())
-    else {
+    let dims = if ext == "tif" || ext == "tiff" {
+        crate::tiff::probe_file(path)
+            .ok()
+            .map(|info| (info.width, info.height))
+    } else {
+        image::ImageReader::open(path)
+            .ok()
+            .and_then(|r| r.with_guessed_format().ok())
+            .and_then(|r| r.into_dimensions().ok())
+    };
+    let Some((w, h)) = dims else {
         return false;
     };
     u64::from(w) * u64::from(h) >= TILED_PIXEL_THRESHOLD
@@ -70,6 +76,8 @@ pub struct TiledSource {
     pub overview_img: Arc<RenderImage>,
     /// 大画布 PSD / PSB：按区域流式解码合成图（其余格式为 None）
     pub psd: Option<Arc<crate::viewer::PsdSource>>,
+    /// 大型 TIFF：无压缩 8/16 位直读解码器（其它 TIFF 为 None，走 WIC 回退）
+    pub tiff: Option<Arc<crate::tiff::TiffFast>>,
 }
 
 impl TiledSource {
@@ -144,6 +152,28 @@ pub fn load_source(path: &Path, ext: &str, w: u32, h: u32) -> Result<TiledSource
     let ow = ((w as f32 * scale).round() as u32).clamp(1, w);
     let oh = ((h as f32 * scale).round() as u32).clamp(1, h);
 
+    if ext == "tif" || ext == "tiff" {
+        if let Ok(info) = crate::tiff::probe_file(path) {
+            if let Some(fast) = crate::tiff::TiffFast::from_info(path, info) {
+                let (ov_bgra, ov_w, ov_h) = fast.overview(ow, oh)?;
+                let overview_img = make_render_image(ov_bgra.clone(), ov_w, ov_h);
+                return Ok(TiledSource {
+                    id: NEXT_SOURCE_ID.fetch_add(1, Ordering::Relaxed),
+                    path: path.to_path_buf(),
+                    w,
+                    h,
+                    is_png: false,
+                    overview_bgra: ov_bgra,
+                    overview_w: ov_w,
+                    overview_h: ov_h,
+                    overview_img,
+                    psd: None,
+                    tiff: Some(Arc::new(fast)),
+                });
+            }
+        }
+    }
+
     let (ov_bgra, ov_w, ov_h) = if is_png {
         // PNG 无 WIC 缩放：用流式逐行读取 + 盒式降采样生成概览，不分配整图缓冲
         // 先确认 WIC 能打开此 PNG（1:1 局部解码依赖它）
@@ -151,7 +181,7 @@ pub fn load_source(path: &Path, ext: &str, w: u32, h: u32) -> Result<TiledSource
         let p = decode_png_region(path, 0, 0, w, h, ow, oh)?;
         (p.bgra, p.w, p.h)
     } else {
-        // JPEG：WIC 缩放解码整图概览（只产出低分辨率像素，不展开整图）
+        // JPEG / 压缩 TIFF：WIC 缩放解码整图概览（只产出低分辨率像素，不展开整图）
         let r = wic_decode(path, w, h, 0, 0, w, h, ow, oh, 0, 0)?;
         (r.bgra, r.w, r.h)
     };
@@ -167,6 +197,7 @@ pub fn load_source(path: &Path, ext: &str, w: u32, h: u32) -> Result<TiledSource
         overview_h: ov_h,
         overview_img,
         psd: None,
+        tiff: None,
     })
 }
 
@@ -189,6 +220,36 @@ pub fn decode_region(src: &TiledSource, req: &RegionRequest) -> Result<RegionRes
         return Err("解码区域为空".to_string());
     }
     let lod = req.lod_milli as f64 / 1000.0;
+
+    if let Some(tiff) = &src.tiff {
+        let want_ow = ((rw as f64 * lod).round().max(1.0) as u32).min(rw);
+        let want_oh = ((rh as f64 * lod).round().max(1.0) as u32).min(rh);
+        let (part, w0, h0) = tiff.decode_region(rx, ry, rw, rh, want_ow, want_oh)?;
+        let (mut bgra, w, h) = if rot == 0 {
+            (part, w0, h0)
+        } else {
+            rotate_bgra_pub(&part, w0, h0, rot)
+        };
+        apply_chan(&mut bgra, req.chan);
+        let (ox, oy, aow, aoh) = map_rect_to_oriented(
+            rx as f32,
+            ry as f32,
+            (rx + rw) as f32,
+            (ry + rh) as f32,
+            src.w as f32,
+            src.h as f32,
+            rot,
+        );
+        return Ok(RegionResult {
+            bgra,
+            w,
+            h,
+            ox,
+            oy,
+            ow: aow,
+            oh: aoh,
+        });
+    }
 
     if let Some(psd) = &src.psd {
         let want_ow = ((rw as f64 * lod).round().max(1.0) as u32).min(rw);
@@ -583,6 +644,12 @@ fn wic_decode(
             Height: (sy1 - sy0) as i32,
         };
         let (out_w, out_h) = (sx1 - sx0, sy1 - sy0);
+        let want_px = u64::from(want_ow) * u64::from(want_oh);
+        if u64::from(out_w) * u64::from(out_h) > 64_000_000
+            && u64::from(out_w) * u64::from(out_h) > want_px.saturating_mul(4)
+        {
+            return Err("WIC 解码器不支持此缩放档位，已取消整图缓冲分配".to_string());
+        }
 
         let (bpp, kind) = if fmt == GUID_WICPixelFormat32bppBGRA {
             (4usize, 0u8)

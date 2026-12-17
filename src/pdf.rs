@@ -12,6 +12,21 @@ use std::os::windows::fs::FileExt;
 
 static NEXT_DOC_ID: AtomicU64 = AtomicU64::new(1);
 
+/// 屏幕显示时允许的最小整页光栅宽度。缩得很小时也按真实屏幕像素重绘，
+/// 避免把高分辨率整页图交给 GPU 暴力缩小造成文字发虚 / 锯齿。
+pub const MIN_RENDER_WIDTH: u32 = 64;
+
+/// PDF 的 1 pt = 1/72 英寸；按 Windows / CSS 标准 96 DPI 换算，
+/// 100%（1:1）时 1 pt 对应 96/72 个逻辑像素。GPUI 的逻辑像素会再乘系统缩放比，
+/// 因此 1:1 下 PDF 的物理显示尺寸与 2345 等常见看图器的标准刻度一致。
+pub const LOGICAL_PX_PER_PT: f32 = 96.0 / 72.0;
+
+/// 按 PDF 原始 pt 宽度换算 100% 视图下的逻辑像素宽度（不再套用人为的最小/最大宽度，
+/// 否则小页面会被放大、大页面会被压缩，导致缩放百分比和 1:1 失真）。
+pub fn display_width_for_points(pw: f32) -> u32 {
+    (pw.max(1.0) * LOGICAL_PX_PER_PT).round().max(1.0) as u32
+}
+
 /// 进程内所有 PDFium 调用（pdfium-render 封装的调用与下方直接 FFI 的局部渲染）串行化，
 /// 防止两条路径同时进入非线程安全的 PDFium 原生库。
 static PDF_LOCK: Mutex<()> = Mutex::new(());
@@ -772,8 +787,9 @@ impl PdfDocState {
             return Err("页码超出范围".to_string());
         }
         let max_w = self.max_render_width(index);
+        let min_w = f32::from(MIN_RENDER_WIDTH as u16);
         let target_width = (target_width as f32)
-            .clamp(160.0, max_w)
+            .clamp(min_w, max_w.max(min_w))
             .round()
             .max(1.0) as i32;
         let _guard = lock_pdfium();
@@ -864,10 +880,10 @@ impl PdfDocState {
         })
     }
 
-    /// 屏幕显示用的默认光栅宽度：约 2.4 倍 pt 尺寸，小页至少 1400px
+    /// 100% 视图下的页面逻辑宽度：按 96 DPI 将 pt 换算为逻辑像素
     pub fn display_width_for(&self, index: usize) -> u32 {
         let (pw, _) = self.page_sizes.get(index).copied().unwrap_or((595.0, 842.0));
-        ((pw * 2.4).round() as u32).clamp(1400, 2600)
+        display_width_for_points(pw)
     }
 
     /// 高倍缩放时的视口局部渲染：把整页按 page_px_w × page_px_h 的虚拟像素坐标映射，
@@ -1044,7 +1060,7 @@ impl PdfDocState {
         } else {
             target_display_width
         };
-        let base = self.render_page_pixels(index, target_orig.max(160), print_quality)?;
+        let base = self.render_page_pixels(index, target_orig.max(MIN_RENDER_WIDTH), print_quality)?;
         let (bgra, w, h) = rotate_bgra(base.bgra, base.width, base.height, rot);
         Ok(PixelPage {
             bgra,
