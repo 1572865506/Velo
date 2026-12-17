@@ -458,6 +458,14 @@ enum CtxAction {
     OcrCopyText,
 }
 
+/// 右键菜单条目：普通动作、分隔线或带二级菜单的条目
+#[derive(Clone)]
+enum CtxEntry {
+    Separator,
+    Action(String, CtxAction),
+    Submenu(String, Vec<CtxEntry>),
+}
+
 /// 图片轻量编辑会话（裁切 / 旋转 / 翻转，保存后写回文件）
 struct EditSession {
     buf: image::RgbaImage,
@@ -740,6 +748,135 @@ fn build_ocr_overlay(
 
 fn rgb_from_triplet(c: [u8; 3]) -> gpui::Rgba {
     rgb(((c[0] as u32) << 16) | ((c[1] as u32) << 8) | c[2] as u32)
+}
+
+fn ocr_line_display_text<'a>(l: &'a OcrOverlayLine, show_translated: bool) -> &'a str {
+    if show_translated {
+        l.translated
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&l.ocr)
+    } else {
+        &l.ocr
+    }
+}
+
+/// OCR 覆盖层里的一个字（用于鼠标正常拖选复制），框按等宽近似分布在行框内
+#[derive(Clone)]
+struct OcrSelChar {
+    ch: char,
+    rect: [f32; 4],
+    line: usize,
+}
+
+fn ocr_sel_chars(snap: &OcrOverlaySnap) -> Vec<OcrSelChar> {
+    let mut out = Vec::new();
+    for (li, l) in snap.lines.iter().enumerate() {
+        let text = ocr_line_display_text(l, snap.show_translated);
+        let chars: Vec<char> = text.chars().collect();
+        let n = chars.len();
+        if n == 0 {
+            continue;
+        }
+        let w = (l.x1 - l.x0).max(1e-4);
+        for (j, ch) in chars.into_iter().enumerate() {
+            let x0 = l.x0 + w * j as f32 / n as f32;
+            let x1 = l.x0 + w * (j + 1) as f32 / n as f32;
+            out.push(OcrSelChar {
+                ch,
+                rect: [x0, l.y0, x1, l.y1],
+                line: li,
+            });
+        }
+    }
+    out
+}
+
+fn ocr_char_at_norm(ov: &OcrOverlaySnap, nx: f32, ny: f32, allow_far: bool) -> Option<usize> {
+    let mut best_line: Option<usize> = None;
+    let mut best_d = f32::MAX;
+    for (li, l) in ov.lines.iter().enumerate() {
+        let inside = nx >= l.x0 && nx <= l.x1 && ny >= l.y0 && ny <= l.y1;
+        if inside {
+            best_line = Some(li);
+            break;
+        }
+        if allow_far {
+            let dx = if nx < l.x0 {
+                l.x0 - nx
+            } else if nx > l.x1 {
+                nx - l.x1
+            } else {
+                0.0
+            };
+            let dy = if ny < l.y0 {
+                l.y0 - ny
+            } else if ny > l.y1 {
+                ny - l.y1
+            } else {
+                0.0
+            };
+            let d = dx * dx + dy * dy;
+            if d < best_d {
+                best_d = d;
+                best_line = Some(li);
+            }
+        }
+    }
+    let li = best_line?;
+    let l = &ov.lines[li];
+    let text = ocr_line_display_text(l, ov.show_translated);
+    let n = text.chars().count();
+    if n == 0 {
+        return None;
+    }
+    let rel = ((nx - l.x0) / (l.x1 - l.x0).max(1e-4)).clamp(0.0, 0.9999);
+    let j = ((rel * n as f32).floor() as usize).min(n - 1);
+    let offset: usize = ov.lines[..li]
+        .iter()
+        .map(|l| ocr_line_display_text(l, ov.show_translated).chars().count())
+        .sum();
+    Some(offset + j)
+}
+
+fn ocr_selection_rects(snap: &OcrOverlaySnap, sel: &PdfSelection) -> Vec<[f32; 4]> {
+    let a = sel.anchor.idx.min(sel.focus.idx);
+    let b = sel.anchor.idx.max(sel.focus.idx);
+    let chars = ocr_sel_chars(snap);
+    let mut out = Vec::new();
+    let mut cur: Option<(usize, [f32; 4])> = None;
+    for c in chars.iter().skip(a).take(b.saturating_sub(a) + 1) {
+        if let Some((line, r)) = cur {
+            if c.line == line && c.rect[0] <= r[2] + 0.004 && c.rect[0] >= r[0] - 0.004 {
+                cur = Some((
+                    line,
+                    [r[0].min(c.rect[0]), r[1].min(c.rect[1]), r[2].max(c.rect[2]), r[3].max(c.rect[3])],
+                ));
+                continue;
+            }
+            out.push(r);
+        }
+        cur = Some((c.line, c.rect));
+    }
+    if let Some((_, r)) = cur {
+        out.push(r);
+    }
+    out
+}
+
+fn ocr_highlight_children(rects: &[[f32; 4]], page_w: f32, page_h: f32) -> Vec<Div> {
+    rects
+        .iter()
+        .map(|r| {
+            div()
+                .absolute()
+                .left(px(r[0] * page_w))
+                .top(px(r[1] * page_h))
+                .w(px(((r[2] - r[0]) * page_w).max(1.0)))
+                .h(px(((r[3] - r[1]) * page_h).max(1.0)))
+                .bg(gpui::rgba(0x3b82f655))
+        })
+        .collect()
 }
 
 fn text_weight(s: &str) -> f32 {
@@ -1050,6 +1187,9 @@ pub struct Velo {
     ocr_translating: bool,
     ocr_translate_gen: u64,
     ocr_translate_cancel: Option<Arc<AtomicBool>>,
+    /// OCR 覆盖文字的鼠标选择（索引对应覆盖层字符序列）
+    ocr_sel: Option<PdfSelection>,
+    ocr_selecting: bool,
     tabs: Vec<Tab>,
     active: usize,
     dragging: bool,
@@ -1074,6 +1214,8 @@ pub struct Velo {
     pdf_selecting: bool,
     /// 右键菜单弹出位置（窗口客户区逻辑坐标）
     context_menu: Option<(f32, f32)>,
+    /// 当前展开的二级菜单项下标
+    context_submenu: Option<usize>,
     /// 正在拖鸟瞰图里的可视框
     mm_drag: bool,
     mm_last: Point<Pixels>,
@@ -1191,6 +1333,8 @@ impl Velo {
             ocr_translating: false,
             ocr_translate_gen: 0,
             ocr_translate_cancel: None,
+            ocr_sel: None,
+            ocr_selecting: false,
             tabs: vec![Tab::empty(prefs.fit)],
             active: 0,
             dragging: false,
@@ -1207,6 +1351,7 @@ impl Velo {
             pdf_sel: None,
             pdf_selecting: false,
             context_menu: None,
+            context_submenu: None,
             mm_drag: false,
             mm_last: point(px(0.), px(0.)),
             hist_job_key: None,
@@ -3691,28 +3836,25 @@ fn file_starts_with_pdf(path: &Path) -> bool {
         Some(t)
     }
 
-    /// 确保 OCR 结果有一个独立的副本标签显示在分栏另一侧。
-    /// 返回副本所在下标（若当前标签本身就是 OCR 副本则直接返回当前下标）。
-    fn ensure_ocr_copy_tab(&mut self, cx: &mut Context<Self>) -> Option<usize> {
+    /// 翻译时才开启分栏对照：把 OCR 覆盖层迁移到当前文件的副本标签，原文件一侧保持干净。
+    fn ensure_translation_copy_for_ocr(&mut self, cx: &mut Context<Self>) -> Option<usize> {
         let source_slot = self.active.min(self.tabs.len().saturating_sub(1));
-        let source_uid = self.tabs.get(source_slot)?.uid;
-        if self
-            .ocr_overlay
-            .as_ref()
-            .is_some_and(|o| o.tab_uid == source_uid)
-        {
+        if self.split_on {
             return Some(source_slot);
         }
-        // 同一时间只保留一个 OCR 副本，重新识别前清理旧的副本标签
-        if let Some(old_uid) = self.ocr_overlay.as_ref().map(|o| o.tab_uid) {
-            if let Some(old_idx) = self.tabs.iter().position(|t| t.uid == old_uid) {
-                self.close_tab(old_idx, cx);
-            }
+        if !matches!(&self.ocr_ui, OcrUi::Done { lines, .. } if !lines.is_empty()) {
+            return None;
         }
-        let source_slot = self.tabs.iter().position(|t| t.uid == source_uid)?;
         let copy = self.clone_tab_for_ocr(source_slot)?;
+        let copy_uid = copy.uid;
         self.tabs.push(copy);
         let copy_slot = self.tabs.len() - 1;
+        if let OcrUi::Done { tab_uid, .. } = &mut self.ocr_ui {
+            *tab_uid = copy_uid;
+        }
+        self.ocr_sel = None;
+        self.ocr_selecting = false;
+        self.rebuild_ocr_overlay();
         self.split_on = true;
         self.split_focus = SplitSide::Right;
         self.split_other = source_slot;
@@ -3745,11 +3887,9 @@ fn file_starts_with_pdf(path: &Path) -> bool {
             return;
         }
         self.settings_open = false;
-        let Some(copy_slot) = self.ensure_ocr_copy_tab(cx) else {
-            return;
-        };
+        let slot = self.active.min(self.tabs.len().saturating_sub(1));
         let (tab_uid, ocr_path, label, job, ocr_page, ocr_rot) = {
-            let tab = &self.tabs[copy_slot];
+            let tab = &self.tabs[slot];
             let label = if tab.pdf.is_some() {
                 format!("{} · 第 {} 页", tab.name(), tab.pdf_page + 1)
             } else {
@@ -3789,6 +3929,8 @@ fn file_starts_with_pdf(path: &Path) -> bool {
         self.ocr_show_translation = false;
         self.ocr_overlay_on = false;
         self.ocr_overlay = None;
+        self.ocr_sel = None;
+        self.ocr_selecting = false;
         self.ocr_gen = self.ocr_gen.wrapping_add(1);
         let gen = self.ocr_gen;
         self.ocr_ui = OcrUi::Running {
@@ -3864,9 +4006,11 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                                 None,
                                 false,
                             ));
+                            this.ocr_sel = None;
+                            this.ocr_selecting = false;
                             if line_count > 0 {
                                 this.show_toast(
-                                    format!("识别到 {line_count} 行，已覆盖到副本"),
+                                    format!("识别到 {line_count} 行，已直接覆盖原文"),
                                     cx,
                                 );
                             } else {
@@ -3928,6 +4072,8 @@ fn file_starts_with_pdf(path: &Path) -> bool {
             _ => None,
         };
         self.ocr_overlay = overlay;
+        self.ocr_sel = None;
+        self.ocr_selecting = false;
     }
 
     /// 关闭 OCR 副本 / 清理覆盖与翻译状态
@@ -3943,6 +4089,8 @@ fn file_starts_with_pdf(path: &Path) -> bool {
         self.ocr_show_translation = false;
         self.ocr_overlay_on = false;
         self.ocr_overlay = None;
+        self.ocr_sel = None;
+        self.ocr_selecting = false;
     }
 
     fn set_ocr_target(&mut self, target: &str, cx: &mut Context<Self>) {
@@ -3996,6 +4144,10 @@ fn file_starts_with_pdf(path: &Path) -> bool {
     fn translate_ocr_to(&mut self, target: &str, cx: &mut Context<Self>) {
         if self.ocr_translating {
             self.show_toast("正在翻译中…".to_string(), cx);
+            return;
+        }
+        // 仅在翻译时开启分栏：左侧原文件、右侧带 OCR 覆盖层的副本，便于原文/译文对照
+        if !self.split_on && self.ensure_translation_copy_for_ocr(cx).is_none() {
             return;
         }
         self.set_ocr_target(target, cx);
@@ -4107,6 +4259,7 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                                 this.ocr_show_translation = true;
                                 this.ocr_overlay_on = true;
                                 this.rebuild_ocr_overlay();
+                                cx.notify();
                                 if failed > 0 {
                                     this.show_toast(
                                         format!("翻译完成，{failed} 行失败已保留原文"),
@@ -5004,6 +5157,184 @@ fn file_starts_with_pdf(path: &Path) -> bool {
         }
     }
 
+    fn image_point_norm_at(
+        &self,
+        slot: usize,
+        sw: f32,
+        sh: f32,
+        lx: f32,
+        ly: f32,
+    ) -> Option<(f32, f32)> {
+        let tab = self.tabs.get(slot)?;
+        if tab.pdf.is_some() || sw <= 0.0 || sh <= 0.0 {
+            return None;
+        }
+        let (iw, ih) = tab.dims();
+        if iw <= 0.0 || ih <= 0.0 {
+            return None;
+        }
+        let (vw, vh) = if tab.rot == 90 || tab.rot == 270 {
+            (ih, iw)
+        } else {
+            (iw, ih)
+        };
+        let base = if tab.fit {
+            fit_scale(sw, sh, vw, vh)
+        } else {
+            tab.zoom
+        };
+        let dw = (vw * base).max(1.0);
+        let dh = (vh * base).max(1.0);
+        let left = (sw - dw) / 2.0 + f32::from(tab.pan.x);
+        let top = (sh - dh) / 2.0 + f32::from(tab.pan.y);
+        if lx < left || lx > left + dw || ly < top || ly > top + dh {
+            return None;
+        }
+        Some(((lx - left) / dw, (ly - top) / dh))
+    }
+
+    /// 当前标签/路径/旋转匹配的 OCR 覆盖层（不判断页码）
+    fn ocr_overlay_for_slot(&self, slot: usize) -> Option<OcrOverlaySnap> {
+        if !self.ocr_overlay_on {
+            return None;
+        }
+        let ov = self.ocr_overlay.as_ref()?;
+        let tab = self.tabs.get(slot)?;
+        if ov.tab_uid != tab.uid || ov.path != tab.path || ov.rot != tab.rot {
+            return None;
+        }
+        Some(ov.clone())
+    }
+
+    fn ocr_overlay_hit_at(
+        &self,
+        slot: usize,
+        sw: f32,
+        sh: f32,
+        lx: f32,
+        ly: f32,
+    ) -> Option<(OcrOverlaySnap, f32, f32)> {
+        let ov = self.ocr_overlay_for_slot(slot)?;
+        if self.tabs.get(slot)?.pdf.is_some() {
+            let (page, nx, ny) = self.pdf_point_to_page_at(slot, sw, sh, lx, ly)?;
+            if ov.page != Some(page) {
+                return None;
+            }
+            Some((ov, nx, ny))
+        } else {
+            if ov.page.is_some() {
+                return None;
+            }
+            let (nx, ny) = self.image_point_norm_at(slot, sw, sh, lx, ly)?;
+            Some((ov, nx, ny))
+        }
+    }
+
+    fn ocr_selection_start(
+        &mut self,
+        slot: usize,
+        sw: f32,
+        sh: f32,
+        lx: f32,
+        ly: f32,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.ocr_selecting = false;
+        let Some((ov, nx, ny)) = self.ocr_overlay_hit_at(slot, sw, sh, lx, ly) else {
+            return false;
+        };
+        let Some(idx) = ocr_char_at_norm(&ov, nx, ny, false) else {
+            self.ocr_sel = None;
+            cx.notify();
+            return false;
+        };
+        let page = ov.page.unwrap_or(0);
+        self.pdf_sel = None;
+        self.pdf_selecting = false;
+        self.ocr_sel = Some(PdfSelection {
+            anchor: PdfPos { page, idx },
+            focus: PdfPos { page, idx },
+        });
+        self.ocr_selecting = true;
+        self.dragging = false;
+        self.drag_side = None;
+        cx.notify();
+        true
+    }
+
+    fn ocr_selection_extend(
+        &mut self,
+        slot: usize,
+        sw: f32,
+        sh: f32,
+        lx: f32,
+        ly: f32,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.ocr_selecting {
+            return;
+        }
+        let Some((ov, nx, ny)) = self.ocr_overlay_hit_at(slot, sw, sh, lx, ly) else {
+            return;
+        };
+        let Some(idx) = ocr_char_at_norm(&ov, nx, ny, true) else {
+            return;
+        };
+        let page = ov.page.unwrap_or(0);
+        if let Some(sel) = self.ocr_sel.as_mut() {
+            let p = PdfPos { page, idx };
+            if sel.focus != p {
+                sel.focus = p;
+                cx.notify();
+            }
+        }
+    }
+
+    fn ocr_selection_text(&self) -> String {
+        let Some(ov) = self.ocr_overlay.as_ref() else {
+            return String::new();
+        };
+        let Some(sel) = self.ocr_sel else {
+            return String::new();
+        };
+        let tab = self.cur();
+        if !self.ocr_overlay_on || ov.tab_uid != tab.uid || ov.path != tab.path {
+            return String::new();
+        }
+        if sel.anchor.page != ov.page.unwrap_or(0) {
+            return String::new();
+        }
+        let a = sel.anchor.idx.min(sel.focus.idx);
+        let b = sel.anchor.idx.max(sel.focus.idx);
+        let chars = ocr_sel_chars(ov);
+        if chars.is_empty() || a >= chars.len() {
+            return String::new();
+        }
+        let b = b.min(chars.len() - 1);
+        let mut out = String::new();
+        let mut prev_line: Option<usize> = None;
+        for c in &chars[a..=b] {
+            if let Some(pl) = prev_line {
+                if c.line != pl {
+                    out.push('\n');
+                }
+            }
+            out.push(c.ch);
+            prev_line = Some(c.line);
+        }
+        out
+    }
+
+    fn ocr_sel_rects_for_page(&self, ov: &OcrOverlaySnap) -> Vec<[f32; 4]> {
+        let Some(sel) = self.ocr_sel else {
+            return Vec::new();
+        };
+        if sel.anchor.page != ov.page.unwrap_or(0) {
+            return Vec::new();
+        }
+        ocr_selection_rects(ov, &sel)
+    }
+
     fn pdf_selection_start(
         &mut self,
         slot: usize,
@@ -5014,6 +5345,8 @@ fn file_starts_with_pdf(path: &Path) -> bool {
         cx: &mut Context<Self>,
     ) -> bool {
         self.pdf_selecting = false;
+        self.ocr_sel = None;
+        self.ocr_selecting = false;
         let Some((page, nx, ny)) = self.pdf_point_to_page_at(slot, sw, sh, lx, ly) else {
             self.pdf_sel = None;
             cx.notify();
@@ -5150,9 +5483,15 @@ fn file_starts_with_pdf(path: &Path) -> bool {
     }
 
     fn copy_pdf_selection(&mut self, cx: &mut Context<Self>) {
+        let ocr_text = self.ocr_selection_text();
+        if !ocr_text.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(ocr_text));
+            self.show_toast("已复制选中文字".to_string(), cx);
+            return;
+        }
         let text = self.pdf_selection_text();
         if text.is_empty() {
-            self.show_toast("请先在 PDF 页面上按住左键拖动选择文本".to_string(), cx);
+            self.show_toast("请先在页面上按住左键拖动选择文本".to_string(), cx);
             return;
         }
         cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -5160,6 +5499,27 @@ fn file_starts_with_pdf(path: &Path) -> bool {
     }
 
     fn select_all_pdf_text(&mut self, cx: &mut Context<Self>) {
+        let slot = self.active.min(self.tabs.len().saturating_sub(1));
+        if let Some(ov) = self.ocr_overlay_for_slot(slot) {
+            let applies = if self.tabs[slot].pdf.is_some() {
+                ov.page == Some(self.tabs[slot].pdf_page)
+            } else {
+                ov.page.is_none()
+            };
+            if applies {
+                let chars = ocr_sel_chars(&ov);
+                if !chars.is_empty() {
+                    let page = ov.page.unwrap_or(0);
+                    self.ocr_sel = Some(PdfSelection {
+                        anchor: PdfPos { page, idx: 0 },
+                        focus: PdfPos { page, idx: chars.len() - 1 },
+                    });
+                    self.pdf_sel = None;
+                    cx.notify();
+                    return;
+                }
+            }
+        }
         let Some(st) = self.cur().pdf.clone() else {
             return;
         };
@@ -5182,66 +5542,78 @@ fn file_starts_with_pdf(path: &Path) -> bool {
         cx.notify();
     }
 
-    fn context_menu_items(&self) -> Vec<(String, Option<CtxAction>)> {
-        let sep = || (String::new(), None);
-        let mut items: Vec<(String, Option<CtxAction>)> = Vec::new();
+    fn context_menu_items(&self) -> Vec<CtxEntry> {
+        let sep = || CtxEntry::Separator;
+        let act = |label: &str, a: CtxAction| CtxEntry::Action(label.to_string(), a);
+        let mut items: Vec<CtxEntry> = Vec::new();
         let tab = self.cur();
-        let ocr_here = self.ocr_overlay.as_ref().is_some_and(|o| {
-            o.tab_uid == tab.uid && o.path == tab.path
-        });
+        let ocr_here = self
+            .ocr_overlay
+            .as_ref()
+            .is_some_and(|o| o.tab_uid == tab.uid && o.path == tab.path);
         let ocr_has_lines = matches!(&self.ocr_ui, OcrUi::Done { lines, .. } if !lines.is_empty());
         let ocr_translated = matches!(&self.ocr_ui, OcrUi::Done { translation: Some(_), .. });
-        let push_ocr_translate_items = |items: &mut Vec<(String, Option<CtxAction>)>| {
-            if !(ocr_here && ocr_has_lines) {
-                return;
-            }
-            items.push((
+
+        // OCR 相关动作合并进二级菜单；翻译语种也放到单独的二级菜单
+        let mut ocr_menu: Vec<CtxEntry> = Vec::new();
+        if ocr_here {
+            ocr_menu.push(act("重新识别", CtxAction::OcrCurrent));
+        } else if tab.pdf.is_some() {
+            ocr_menu.push(act("识别当前页", CtxAction::OcrCurrent));
+        } else {
+            ocr_menu.push(act("识别图片文字", CtxAction::OcrCurrent));
+        }
+        if ocr_here && ocr_has_lines {
+            ocr_menu.push(sep());
+            ocr_menu.push(act(
                 if self.ocr_show_translation && ocr_translated {
-                    "复制译文".into()
+                    "复制译文"
                 } else {
-                    "复制识别文字".into()
+                    "复制识别文字"
                 },
-                Some(CtxAction::OcrCopyText),
+                CtxAction::OcrCopyText,
             ));
             if ocr_translated {
-                items.push((
+                ocr_menu.push(act(
                     if self.ocr_show_translation {
-                        "显示 OCR 原文".into()
+                        "显示 OCR 原文"
                     } else {
-                        "显示译文".into()
+                        "显示译文"
                     },
-                    Some(CtxAction::OcrToggleTranslation),
+                    CtxAction::OcrToggleTranslation,
                 ));
             }
-            items.push((
+            ocr_menu.push(act(
                 if self.ocr_overlay_on {
-                    "隐藏 OCR 覆盖".into()
+                    "隐藏 OCR 覆盖"
                 } else {
-                    "显示 OCR 覆盖".into()
+                    "显示 OCR 覆盖"
                 },
-                Some(CtxAction::OcrToggleOverlay),
+                CtxAction::OcrToggleOverlay,
             ));
-            if !self.ocr_translating {
-                items.push(("翻译为中文".into(), Some(CtxAction::OcrTranslateZh)));
-                items.push(("翻译为 English".into(), Some(CtxAction::OcrTranslateEn)));
-                items.push(("翻译为日本語".into(), Some(CtxAction::OcrTranslateJa)));
-                items.push(("翻译为한국어".into(), Some(CtxAction::OcrTranslateKo)));
-            }
-        };
+        }
+        let mut translate_menu: Vec<CtxEntry> = Vec::new();
+        if ocr_here && ocr_has_lines {
+            translate_menu.push(act("中文", CtxAction::OcrTranslateZh));
+            translate_menu.push(act("English", CtxAction::OcrTranslateEn));
+            translate_menu.push(act("日本語", CtxAction::OcrTranslateJa));
+            translate_menu.push(act("한국어", CtxAction::OcrTranslateKo));
+        }
+
         if let Some(edit) = tab.edit.as_ref() {
             if edit.crop_mode {
-                items.push(("应用裁切".into(), Some(CtxAction::EditApplyCrop)));
-                items.push(("重置选区为整张图".into(), Some(CtxAction::EditCrop)));
-                items.push(("取消裁切".into(), Some(CtxAction::EditCancelCrop)));
+                items.push(act("应用裁切", CtxAction::EditApplyCrop));
+                items.push(act("重置选区为整张图", CtxAction::EditCrop));
+                items.push(act("取消裁切", CtxAction::EditCancelCrop));
             } else {
-                items.push(("裁切…".into(), Some(CtxAction::EditCrop)));
-                items.push(("向左旋转 90°".into(), Some(CtxAction::EditRotateL)));
-                items.push(("向右旋转 90°".into(), Some(CtxAction::EditRotateR)));
-                items.push(("水平翻转".into(), Some(CtxAction::EditFlipH)));
-                items.push(("垂直翻转".into(), Some(CtxAction::EditFlipV)));
-                items.push(("重置修改".into(), Some(CtxAction::EditReset)));
+                items.push(act("裁切…", CtxAction::EditCrop));
+                items.push(act("向左旋转 90°", CtxAction::EditRotateL));
+                items.push(act("向右旋转 90°", CtxAction::EditRotateR));
+                items.push(act("水平翻转", CtxAction::EditFlipH));
+                items.push(act("垂直翻转", CtxAction::EditFlipV));
+                items.push(act("重置修改", CtxAction::EditReset));
                 items.push(sep());
-                items.push(("另存为…".into(), Some(CtxAction::EditSaveAs)));
+                items.push(act("另存为…", CtxAction::EditSaveAs));
                 if let Some(p) = tab.path.as_ref() {
                     let ext = p
                         .extension()
@@ -5254,66 +5626,82 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                         } else {
                             "覆盖保存"
                         };
-                        items.push((label.into(), Some(CtxAction::EditOverwrite)));
+                        items.push(act(label, CtxAction::EditOverwrite));
                     }
                 }
             }
             items.push(sep());
-            items.push(("退出编辑".into(), Some(CtxAction::ExitEdit)));
+            items.push(act("退出编辑", CtxAction::ExitEdit));
             return items;
         }
         if tab.pdf.is_some() {
-            items.push(("上一页".into(), Some(CtxAction::PrevPage)));
-            items.push(("下一页".into(), Some(CtxAction::NextPage)));
+            items.push(act("上一页", CtxAction::PrevPage));
+            items.push(act("下一页", CtxAction::NextPage));
             items.push(sep());
-            items.push(("复制选中文本（Ctrl+C）".into(), Some(CtxAction::CopyText)));
-            items.push(("全选当前页文本（Ctrl+A）".into(), Some(CtxAction::SelectAllText)));
-            items.push(("OCR 识别当前页（Ctrl+Shift+O）".into(), Some(CtxAction::OcrCurrent)));
-            push_ocr_translate_items(&mut items);
+            items.push(act("复制选中文本（Ctrl+C）", CtxAction::CopyText));
+            items.push(act("全选当前页文本（Ctrl+A）", CtxAction::SelectAllText));
+            if !ocr_menu.is_empty() {
+                items.push(CtxEntry::Submenu("OCR".into(), ocr_menu));
+            }
+            if !translate_menu.is_empty() {
+                items.push(CtxEntry::Submenu("翻译".into(), translate_menu));
+            }
             items.push(sep());
-            items.push(("适应窗口".into(), Some(CtxAction::Fit)));
-            items.push(("实际大小 1:1".into(), Some(CtxAction::ActualSize)));
-            items.push(("放大".into(), Some(CtxAction::ZoomIn)));
-            items.push(("缩小".into(), Some(CtxAction::ZoomOut)));
+            items.push(act("适应窗口", CtxAction::Fit));
+            items.push(act("实际大小 1:1", CtxAction::ActualSize));
+            items.push(act("放大", CtxAction::ZoomIn));
+            items.push(act("缩小", CtxAction::ZoomOut));
             let page = tab.pdf_page;
             let has_bm = tab.pdf_bookmarks.contains(&page);
-            items.push((
-                if has_bm { "移除当前页书签".into() } else { "添加当前页书签".into() },
-                Some(CtxAction::ToggleBookmark),
+            items.push(act(
+                if has_bm {
+                    "移除当前页书签"
+                } else {
+                    "添加当前页书签"
+                },
+                CtxAction::ToggleBookmark,
             ));
             items.push(sep());
-            items.push(("打印…".into(), Some(CtxAction::Print)));
-            items.push(("设置中心".into(), Some(CtxAction::OpenSettings)));
+            items.push(act("打印…", CtxAction::Print));
+            items.push(act("设置中心", CtxAction::OpenSettings));
             return items;
         }
         if tab.loaded.is_some() {
-            items.push(("适应窗口".into(), Some(CtxAction::Fit)));
-            items.push(("实际大小 1:1".into(), Some(CtxAction::ActualSize)));
-            items.push(("放大".into(), Some(CtxAction::ZoomIn)));
-            items.push(("缩小".into(), Some(CtxAction::ZoomOut)));
+            items.push(act("适应窗口", CtxAction::Fit));
+            items.push(act("实际大小 1:1", CtxAction::ActualSize));
+            items.push(act("放大", CtxAction::ZoomIn));
+            items.push(act("缩小", CtxAction::ZoomOut));
             items.push(sep());
-            items.push(("向右旋转 90°".into(), Some(CtxAction::RotateCw)));
-            items.push(("向左旋转 90°".into(), Some(CtxAction::RotateCcw)));
-            items.push(("OCR 识别图片文字（Ctrl+Shift+O）".into(), Some(CtxAction::OcrCurrent)));
-            push_ocr_translate_items(&mut items);
-            items.push(("编辑图片".into(), Some(CtxAction::ToggleEdit)));
-            items.push((
-                if self.info_open { "隐藏图片信息".into() } else { "显示图片信息".into() },
-                Some(CtxAction::ToggleInfo),
+            items.push(act("向右旋转 90°", CtxAction::RotateCw));
+            items.push(act("向左旋转 90°", CtxAction::RotateCcw));
+            if !ocr_menu.is_empty() {
+                items.push(CtxEntry::Submenu("OCR".into(), ocr_menu));
+            }
+            if !translate_menu.is_empty() {
+                items.push(CtxEntry::Submenu("翻译".into(), translate_menu));
+            }
+            items.push(act("编辑图片", CtxAction::ToggleEdit));
+            items.push(act(
+                if self.info_open {
+                    "隐藏图片信息"
+                } else {
+                    "显示图片信息"
+                },
+                CtxAction::ToggleInfo,
             ));
             items.push(sep());
-            items.push(("打印…".into(), Some(CtxAction::Print)));
-            items.push(("设置中心".into(), Some(CtxAction::OpenSettings)));
+            items.push(act("打印…", CtxAction::Print));
+            items.push(act("设置中心", CtxAction::OpenSettings));
         } else {
-            items.push(("打开文件…".into(), Some(CtxAction::OpenFile)));
-            items.push(("设置中心".into(), Some(CtxAction::OpenSettings)));
-            items.push(("切换明暗主题".into(), Some(CtxAction::ToggleTheme)));
+            items.push(act("打开文件…", CtxAction::OpenFile));
+            items.push(act("设置中心", CtxAction::OpenSettings));
+            items.push(act("切换明暗主题", CtxAction::ToggleTheme));
         }
         items
     }
-
     fn run_ctx_action(&mut self, action: CtxAction, window: &mut Window, cx: &mut Context<Self>) {
         self.context_menu = None;
+        self.context_submenu = None;
         match action {
             CtxAction::OpenFile => self.open_dialog(cx),
             CtxAction::Fit => self.reset_fit(cx),
@@ -5699,6 +6087,10 @@ fn file_starts_with_pdf(path: &Path) -> bool {
         } else {
             None
         };
+        let pane_ocr_sel = pane_ocr
+            .as_ref()
+            .map(|ov| self.ocr_sel_rects_for_page(ov))
+            .unwrap_or_default();
         // 大图分块渲染：先为这一侧画布发起当前可见区域的解码请求，再取快照绘制
         {
             let pre = self.tabs.get(slot).and_then(|t| {
@@ -5803,6 +6195,9 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                         for d in ocr_overlay_children(ov, w, h) {
                             pg = pg.child(d);
                         }
+                        for d in ocr_highlight_children(&pane_ocr_sel, w, h) {
+                            pg = pg.child(d);
+                        }
                     }
                 }
                 body = body.child(pg);
@@ -5867,6 +6262,9 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                     if let Some(ov) = pane_ocr.as_ref() {
                         if ov.page == Some(i) {
                             for d in ocr_overlay_children(ov, w, h) {
+                                pg = pg.child(d);
+                            }
+                            for d in ocr_highlight_children(&pane_ocr_sel, w, h) {
                                 pg = pg.child(d);
                             }
                         }
@@ -5967,6 +6365,9 @@ fn file_starts_with_pdf(path: &Path) -> bool {
             if let Some(ov) = pane_ocr.as_ref() {
                 if ov.page.is_none() {
                     for d in ocr_overlay_children(ov, dw, dh) {
+                        img_box = img_box.child(d);
+                    }
+                    for d in ocr_highlight_children(&pane_ocr_sel, dw, dh) {
                         img_box = img_box.child(d);
                     }
                 }
@@ -6133,7 +6534,20 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                         }
                         return;
                     }
-                    if is_pdf {
+                    let mut ocr_page_active = false;
+                    if this.ocr_overlay_on {
+                        if this.ocr_selection_start(
+                            cur_slot, pane_w, pane_h, lx, ly, cx,
+                        ) {
+                            this.dragging = false;
+                            this.drag_side = None;
+                            return;
+                        }
+                        ocr_page_active = this
+                            .ocr_overlay_hit_at(cur_slot, pane_w, pane_h, lx, ly)
+                            .is_some();
+                    }
+                    if is_pdf && !ocr_page_active {
                         let started = this.pdf_selection_start(
                             cur_slot, pane_w, pane_h, lx, ly, cx,
                         );
@@ -6166,6 +6580,7 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                     this.blur_inputs(cx);
                     // 先让右键所在侧获得焦点，右键菜单才会针对这一栏的 OCR 副本
                     this.focus_split_side(side, cx);
+                    this.context_submenu = None;
                     this.context_menu =
                         Some((f32::from(event.position.x), f32::from(event.position.y)));
                     cx.notify();
@@ -6299,6 +6714,22 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                     }
                     let base_x = f32::from(event.position.x) - sidebar_w;
                     let ly = f32::from(event.position.y) - crate::TITLEBAR_H;
+                    if this.ocr_selecting {
+                        let sel_side = this.split_focus;
+                        let sel_slot = this.split_slot(sel_side);
+                        let sel_w = if matches!(sel_side, SplitSide::Left) {
+                            left_w
+                        } else {
+                            right_w
+                        };
+                        let lx = if matches!(sel_side, SplitSide::Left) {
+                            base_x
+                        } else {
+                            base_x - left_w
+                        };
+                        this.ocr_selection_extend(sel_slot, sel_w, pane_h, lx, ly, cx);
+                        return;
+                    }
                     if this.pdf_selecting {
                         let sel_side = this.split_focus;
                         let sel_slot = this.split_slot(sel_side);
@@ -6334,8 +6765,16 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                         } else {
                             base_x - left_w
                         };
+                        let over_ocr = this
+                            .ocr_overlay_hit_at(slot, side_w, pane_h, lx, ly)
+                            .and_then(|(ov, nx, ny)| {
+                                ocr_char_at_norm(&ov, nx, ny, false)
+                            })
+                            .is_some();
                         let over_text = if (base_x - left_w).abs() <= 7.0 {
                             false
+                        } else if over_ocr {
+                            true
                         } else if let Some(t) = this.tabs.get(slot) {
                             t.pdf.is_some()
                                 && t.edit.is_none()
@@ -6407,6 +6846,12 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                     } else {
                         this.tabs[slot].pan = point(base.x + dx, base.y + dy);
                     }
+                    let p_pan = this.tabs[slot].pan;
+                    let p_scroll = this.tabs[slot].pdf_scroll;
+                    let p_page = this.tabs[slot].pdf_page;
+                    let p_zoom = this.tabs[slot].zoom;
+                    let p_is_pdf = this.tabs[slot].pdf.is_some();
+                    let p_doc = this.tabs[slot].pdf.as_ref().map(|p| p.id);
                     if this.split_lock {
                         let other_slot = this.split_slot(side.other());
                         if other_slot != slot {
@@ -6415,27 +6860,47 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                             if let Some(ot) = this.tabs.get_mut(other_slot) {
                                 if !ot.fit {
                                     if let Some(ost) = ot.pdf.clone() {
-                                        let (ob, _ototal) =
-                                            pdf_cont_layout(&ost.page_sizes, ot.zoom, other_w, pane_h, ot.rot);
-                                        let oscroll = scroll_o - f32::from(dy);
-                                        let mut best = ot.pdf_page;
-                                        let mut best_vis = -1.0_f32;
-                                        for (i, b) in ob.iter().enumerate() {
-                                            let vis = ((b.0 + b.2).min(oscroll + pane_h)
-                                                - b.0.max(oscroll))
-                                            .max(0.0);
-                                            if vis > best_vis {
-                                                best_vis = vis;
-                                                best = i;
+                                        let same_view = p_is_pdf
+                                            && Some(ost.id) == p_doc
+                                            && (ot.zoom - p_zoom).abs() < 0.002;
+                                        if same_view {
+                                            // 同一文档、同一比例时直接对齐两侧的平移/滚动值，
+                                            // 不沿用可能因缩放锚点不同而残留在两侧的偏移差
+                                            ot.pan = p_pan;
+                                            ot.pdf_scroll = p_scroll;
+                                            ot.pdf_page = p_page;
+                                        } else {
+                                            let (ob, _ototal) = pdf_cont_layout(
+                                                &ost.page_sizes,
+                                                ot.zoom,
+                                                other_w,
+                                                pane_h,
+                                                ot.rot,
+                                            );
+                                            let oscroll = scroll_o - f32::from(dy);
+                                            let mut best = ot.pdf_page;
+                                            let mut best_vis = -1.0_f32;
+                                            for (i, b) in ob.iter().enumerate() {
+                                                let vis = ((b.0 + b.2).min(oscroll + pane_h)
+                                                    - b.0.max(oscroll))
+                                                .max(0.0);
+                                                if vis > best_vis {
+                                                    best_vis = vis;
+                                                    best = i;
+                                                }
+                                            }
+                                            ot.pan = point(base_o.x + dx, px(0.));
+                                            ot.pdf_scroll = oscroll;
+                                            if best_vis > 0.0 {
+                                                ot.pdf_page = best;
                                             }
                                         }
-                                        ot.pan = point(base_o.x + dx, px(0.));
-                                        ot.pdf_scroll = oscroll;
-                                        if best_vis > 0.0 {
-                                            ot.pdf_page = best;
-                                        }
                                     } else {
-                                        ot.pan = point(base_o.x + dx, base_o.y + dy);
+                                        if !p_is_pdf && (ot.zoom - p_zoom).abs() < 0.002 {
+                                            ot.pan = p_pan;
+                                        } else {
+                                            ot.pan = point(base_o.x + dx, base_o.y + dy);
+                                        }
                                     }
                                 }
                             }
@@ -6459,6 +6924,10 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                     }
                     if this.pdf_selecting {
                         this.pdf_selecting = false;
+                        changed = true;
+                    }
+                    if this.ocr_selecting {
+                        this.ocr_selecting = false;
                         changed = true;
                     }
                     if changed {
@@ -6538,8 +7007,16 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                             if other != slot
                                 && this.tabs.get(other).is_some_and(|t| t.pdf.is_some())
                             {
+                                let axo =
+                                    (other_w / 2.0 + (lx - side_w / 2.0)).clamp(0.0, other_w);
+                                let ayo = ly.clamp(0.0, pane_h);
                                 this.zoom_slot_by_at(
-                                    other, other_w, pane_h, factor, None, cx,
+                                    other,
+                                    other_w,
+                                    pane_h,
+                                    factor,
+                                    Some((axo, ayo)),
+                                    cx,
                                 );
                             }
                         }
@@ -6626,7 +7103,16 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                     if this.split_lock {
                         let other = this.split_slot(side.other());
                         if other != slot {
-                            this.zoom_slot_by_at(other, other_w, pane_h, factor, None, cx);
+                            let axo = (other_w / 2.0 + (lx - side_w / 2.0)).clamp(0.0, other_w);
+                            let ayo = ly.clamp(0.0, pane_h);
+                            this.zoom_slot_by_at(
+                                other,
+                                other_w,
+                                pane_h,
+                                factor,
+                                Some((axo, ayo)),
+                                cx,
+                            );
                         }
                     }
                 }
@@ -6636,6 +7122,7 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                 cx.listener(move |this, event: &gpui::MouseDownEvent, _w, cx| {
                     cx.stop_propagation();
                     this.blur_inputs(cx);
+                    this.context_submenu = None;
                     this.context_menu =
                         Some((f32::from(event.position.x), f32::from(event.position.y)));
                     cx.notify();
@@ -7224,6 +7711,10 @@ impl Render for Velo {
             } else {
                 None
             };
+        let ocr_sel_rects_snap: Vec<[f32; 4]> = ocr_overlay_snap
+            .as_ref()
+            .map(|ov| self.ocr_sel_rects_for_page(ov))
+            .unwrap_or_default();
         // 图片编辑会话快照（裁切框、预览与工作尺寸）
         let edit_snap = self.cur().edit.as_ref().map(|e| {
             (
@@ -8045,6 +8536,17 @@ impl Render for Velo {
                     let lx = f32::from(event.position.x) - sidebar_w;
                     let ly = f32::from(event.position.y) - crate::TITLEBAR_H;
                     this.blur_inputs(cx);
+                    let slot_now = this.active.min(this.tabs.len().saturating_sub(1));
+                    let (sw_now, sh_now) = this.stage_size;
+                    if this.ocr_overlay_on
+                        && this.ocr_selection_start(slot_now, sw_now, sh_now, lx, ly, cx)
+                    {
+                        return;
+                    }
+                    let ocr_page_active = this.ocr_overlay_on
+                        && this
+                            .ocr_overlay_hit_at(slot_now, sw_now, sh_now, lx, ly)
+                            .is_some();
                     if this.cur().edit.is_some() {
                         this.edit_crop_mouse_down((lx, ly), cx);
                         return;
@@ -8053,7 +8555,8 @@ impl Render for Velo {
                         // PDF 模式：点在文字上选中文本；点在非文字区域按住左键直接拖动/平移画布
                         let slot = this.active.min(this.tabs.len().saturating_sub(1));
                         let (sw, sh) = this.stage_size;
-                        let started = this.pdf_selection_start(slot, sw, sh, lx, ly, cx);
+                        let started = !ocr_page_active
+                            && this.pdf_selection_start(slot, sw, sh, lx, ly, cx);
                         if !started && !this.cur().fit {
                             this.dragging = true;
                             this.pdf_hover_text = false;
@@ -8119,6 +8622,7 @@ impl Render for Velo {
                 cx.listener(move |this, event: &gpui::MouseDownEvent, _w, cx| {
                     cx.stop_propagation();
                     this.blur_inputs(cx);
+                    this.context_submenu = None;
                     this.context_menu = Some((f32::from(event.position.x), f32::from(event.position.y)));
                     cx.notify();
                 }),
@@ -8135,6 +8639,10 @@ impl Render for Velo {
                     }
                     if this.pdf_selecting {
                         this.pdf_selecting = false;
+                        changed = true;
+                    }
+                    if this.ocr_selecting {
+                        this.ocr_selecting = false;
                         changed = true;
                     }
                     if changed {
@@ -8156,6 +8664,12 @@ impl Render for Velo {
                 let ly = f32::from(event.position.y) - crate::TITLEBAR_H;
                 if this.cur().edit.is_some() {
                     this.edit_crop_mouse_move((lx, ly), cx);
+                    return;
+                }
+                if this.ocr_selecting {
+                    let slot = this.active.min(this.tabs.len().saturating_sub(1));
+                    let (sw, sh) = this.stage_size;
+                    this.ocr_selection_extend(slot, sw, sh, lx, ly, cx);
                     return;
                 }
                 if this.pdf_selecting {
@@ -8187,12 +8701,17 @@ impl Render for Velo {
                 if this.cur().pdf.is_some() && this.cur().edit.is_none() && !this.mm_drag {
                     let slot = this.active.min(this.tabs.len().saturating_sub(1));
                     let (sw, sh) = this.stage_size;
-                    let over_text = this
-                        .pdf_point_to_page_at(slot, sw, sh, lx, ly)
-                        .and_then(|(page, nx, ny)| {
-                            this.pdf_char_at(slot, page, nx, ny, false)
-                        })
+                    let over_ocr = this
+                        .ocr_overlay_hit_at(slot, sw, sh, lx, ly)
+                        .and_then(|(ov, nx, ny)| ocr_char_at_norm(&ov, nx, ny, false))
                         .is_some();
+                    let over_text = over_ocr
+                        || this
+                            .pdf_point_to_page_at(slot, sw, sh, lx, ly)
+                            .and_then(|(page, nx, ny)| {
+                                this.pdf_char_at(slot, page, nx, ny, false)
+                            })
+                            .is_some();
                     if over_text != this.pdf_hover_text {
                         this.pdf_hover_text = over_text;
                         cx.notify();
@@ -8504,6 +9023,9 @@ impl Render for Velo {
                         for d in ocr_overlay_children(ov, w, h) {
                             pg = pg.child(d);
                         }
+                        for d in ocr_highlight_children(&ocr_sel_rects_snap, w, h) {
+                            pg = pg.child(d);
+                        }
                     }
                 }
                 stack = stack.child(pg);
@@ -8593,6 +9115,9 @@ impl Render for Velo {
                 if let Some(ov) = ocr_overlay_snap.as_ref() {
                     if ov.page == Some(pdf_page) {
                         for d in ocr_overlay_children(ov, disp_w, disp_h) {
+                            boxed = boxed.child(d);
+                        }
+                        for d in ocr_highlight_children(&ocr_sel_rects_snap, disp_w, disp_h) {
                             boxed = boxed.child(d);
                         }
                     }
@@ -8831,6 +9356,9 @@ impl Render for Velo {
             if let Some(ov) = ocr_overlay_snap.as_ref() {
                 if !pdf_active && ov.page.is_none() {
                     for d in ocr_overlay_children(ov, disp_w, disp_h) {
+                        boxed = boxed.child(d);
+                    }
+                    for d in ocr_highlight_children(&ocr_sel_rects_snap, disp_w, disp_h) {
                         boxed = boxed.child(d);
                     }
                 }
@@ -10423,7 +10951,9 @@ impl Render for Velo {
                         this.copy_pdf_selection(cx);
                         return;
                     }
-                    if event.keystroke.modifiers.control && key == "a" && this.cur().pdf.is_some() {
+                    if event.keystroke.modifiers.control && key == "a"
+                        && (this.cur().pdf.is_some() || this.ocr_overlay_on)
+                    {
                         cx.stop_propagation();
                         this.select_all_pdf_text(cx);
                         return;
@@ -11519,16 +12049,22 @@ impl Render for Velo {
             let vp_w = f32::from(vp.width);
             let vp_h = f32::from(vp.height);
             let menu_w = 204.0;
+            let sub_w = 148.0;
             let item_h = 27.0;
             let sep_h = 7.0;
             let pad = 6.0;
-            let content_h: f32 = items
-                .iter()
-                .map(|(_, a)| if a.is_some() { item_h } else { sep_h })
-                .sum::<f32>()
-                + pad * 2.0;
+            let entry_h = |e: &CtxEntry| match e {
+                CtxEntry::Separator => sep_h,
+                _ => item_h,
+            };
+            let content_h: f32 = items.iter().map(entry_h).sum::<f32>() + pad * 2.0;
             let x = mx.min(vp_w - menu_w - 8.0).max(8.0);
             let y = my.min(vp_h - content_h - 8.0).max(8.0);
+            let sub_open = self.context_submenu.and_then(|i| match items.get(i) {
+                Some(CtxEntry::Submenu(_, sub)) => Some((i, sub.clone())),
+                _ => None,
+            });
+            let open_idx = sub_open.as_ref().map(|(i, _)| *i);
             let mut menu = div()
                 .id("ctx-menu")
                 .occlude()
@@ -11552,9 +12088,9 @@ impl Render for Velo {
                     MouseButton::Right,
                     cx.listener(|_, _: &gpui::MouseDownEvent, _w, cx| cx.stop_propagation()),
                 );
-            for (idx, (label, action)) in items.into_iter().enumerate() {
-                match action {
-                    None => {
+            for (idx, entry) in items.iter().enumerate() {
+                match entry {
+                    CtxEntry::Separator => {
                         menu = menu.child(
                             div()
                                 .flex_none()
@@ -11565,7 +12101,9 @@ impl Render for Velo {
                                 .child(div().w_full().h(px(1.)).bg(pal.hairline)),
                         );
                     }
-                    Some(action) => {
+                    CtxEntry::Action(label, action) => {
+                        let action = *action;
+                        let label = label.clone();
                         let is_danger = matches!(action, CtxAction::EditOverwrite);
                         menu = menu.child(
                             div()
@@ -11581,15 +12119,66 @@ impl Render for Velo {
                                 .text_color(if is_danger { pal.accent } else { pal.ink })
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(pal.hover))
+                                .on_mouse_move(cx.listener(
+                                    move |this, _: &gpui::MouseMoveEvent, _w, cx| {
+                                        if this.context_submenu.is_some() {
+                                            this.context_submenu = None;
+                                            cx.notify();
+                                        }
+                                    },
+                                ))
                                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                     this.run_ctx_action(action, window, cx);
                                 }))
                                 .child(label),
                         );
                     }
+                    CtxEntry::Submenu(label, _) => {
+                        let label = label.clone();
+                        let open = open_idx == Some(idx);
+                        menu = menu.child(
+                            div()
+                                .id(("ctx-submenu-trigger", idx))
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap(px(4.))
+                                .h(px(item_h))
+                                .mx(px(4.))
+                                .px(px(9.))
+                                .rounded(px(6.))
+                                .text_size(px(11.))
+                                .text_color(pal.ink)
+                                .cursor_pointer()
+                                .when(open, move |s| s.bg(pal.hover))
+                                .hover(move |s| s.bg(pal.hover))
+                                .on_mouse_move(cx.listener(
+                                    move |this, _: &gpui::MouseMoveEvent, _w, cx| {
+                                        if this.context_submenu != Some(idx) {
+                                            this.context_submenu = Some(idx);
+                                            cx.notify();
+                                        }
+                                    },
+                                ))
+                                .on_click(cx.listener(
+                                    move |this, _: &ClickEvent, _w, cx| {
+                                        this.context_submenu = Some(idx);
+                                        cx.notify();
+                                    },
+                                ))
+                                .child(div().flex_1().min_w(px(0.)).child(label))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(12.))
+                                        .text_color(pal.ink_faint)
+                                        .child("›"),
+                                ),
+                        );
+                    }
                 }
             }
-            let overlay = div()
+            let mut overlay = div()
                 .id("ctx-backdrop")
                 .occlude()
                 .absolute()
@@ -11600,7 +12189,10 @@ impl Render for Velo {
                     MouseButton::Left,
                     cx.listener(|this, _: &gpui::MouseDownEvent, _w, cx| {
                         cx.stop_propagation();
+                        this.context_menu = None;
+                        this.context_submenu = None;
                         this.blur_inputs(cx);
+                        cx.notify();
                     }),
                 )
                 .on_mouse_down(
@@ -11608,10 +12200,88 @@ impl Render for Velo {
                     cx.listener(|this, _: &gpui::MouseDownEvent, _w, cx| {
                         cx.stop_propagation();
                         this.context_menu = None;
+                        this.context_submenu = None;
                         cx.notify();
                     }),
                 )
                 .child(menu);
+            if let Some((idx, sub_items)) = sub_open {
+                let sub_h: f32 = sub_items.iter().map(entry_h).sum::<f32>() + pad * 2.0;
+                let top_off: f32 = items[..idx].iter().map(entry_h).sum::<f32>() + pad;
+                let sx = if x + menu_w + sub_w + 10.0 <= vp_w {
+                    x + menu_w - 4.0
+                } else {
+                    (x - sub_w + 4.0).max(8.0)
+                };
+                let sy = (y + top_off).min(vp_h - sub_h - 8.0).max(8.0);
+                let mut sp = div()
+                    .id("ctx-submenu")
+                    .occlude()
+                    .absolute()
+                    .left(px(sx))
+                    .top(px(sy))
+                    .w(px(sub_w))
+                    .flex()
+                    .flex_col()
+                    .py(px(pad))
+                    .rounded(px(9.))
+                    .bg(pal.pane)
+                    .border_1()
+                    .border_color(pal.border)
+                    .overflow_hidden()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _: &gpui::MouseDownEvent, _w, cx| {
+                            cx.stop_propagation()
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|_, _: &gpui::MouseDownEvent, _w, cx| {
+                            cx.stop_propagation()
+                        }),
+                    );
+                for (si, ent) in sub_items.into_iter().enumerate() {
+                    match ent {
+                        CtxEntry::Separator => {
+                            sp = sp.child(
+                                div()
+                                    .flex_none()
+                                    .h(px(sep_h))
+                                    .mx(px(8.))
+                                    .flex()
+                                    .items_center()
+                                    .child(div().w_full().h(px(1.)).bg(pal.hairline)),
+                            );
+                        }
+                        CtxEntry::Action(label, action) => {
+                            sp = sp.child(
+                                div()
+                                    .id(("ctx-sub-item", si))
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .h(px(item_h))
+                                    .mx(px(4.))
+                                    .px(px(9.))
+                                    .rounded(px(6.))
+                                    .text_size(px(11.))
+                                    .text_color(pal.ink)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(pal.hover))
+                                    .on_click(cx.listener(
+                                        move |this, _: &ClickEvent, window, cx| {
+                                            this.run_ctx_action(action, window, cx);
+                                        },
+                                    ))
+                                    .child(label),
+                            );
+                        }
+                        CtxEntry::Submenu(_, _) => {}
+                    }
+                }
+                overlay = overlay.child(sp);
+            }
             root = root.child(overlay);
         }
 
