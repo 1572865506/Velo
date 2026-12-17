@@ -5318,7 +5318,7 @@ dependencies = [
 
 [[package]]
 name = "velo"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "flashraw",
  "flate2",
@@ -5343,7 +5343,7 @@ dependencies = [
 
 [[package]]
 name = "velo-thumb"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "version_check"
