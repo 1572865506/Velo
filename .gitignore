@@ -1,0 +1,20 @@
+# Build outputs
+/target/
+/installer/dist/
+/installer/output/
+/Velo.exe
+/VeloThumb.dll
+
+# Local test assets and development artifacts
+/testimg/
+/v*.png
+/v*.jpg
+/*.ps1
+*.log
+*.tmp
+
+# Editor / OS files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

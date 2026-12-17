@@ -1,0 +1,80 @@
+# Velo
+
+Velo 是一个面向 Windows 的轻量看图与 PDF 文档查看器，使用 Rust 与 [GPUI](https://github.com/zed-industries/zed)（Zed 的 UI 框架）构建。
+
+界面采用紧凑的自绘标题栏与暗色/浅色双主题，重点优化大图、超大 PDF、PSD/PSB 等重型文件的打开速度、内存占用与缩放清晰度。
+
+## 功能特性
+
+- **图片浏览**：适应窗口 / 1:1 切换、以鼠标位置为锚点的缩放、双击在适应与 1:1 之间切换并聚焦双击点、旋转、翻转、通道切换、轻量裁切编辑与另存。
+- **多格式支持**：覆盖 60+ 扩展名，包括常规图片、HEIC / AVIF / JXL、GIF / APNG / WebP 动图、相机 RAW、SVG / EPS / AI、PSD / PSB、PDF 等。
+- **大图优化**：超高分辨率图片采用分块按需解码与区域渲染；大尺寸 PSD / PSB 通过分块解码在 1:1 缩放时保留原始像素清晰度。
+- **PDF 模式**：PDFium 矢量渲染、缩放与平移边界保护、1:1 / 适应视图、连续滚动、页面旋转、文本选择与复制、目录 / 书签 / 缩略图侧栏、侧栏状态记忆、多页跳转与打印。
+- **标签与分栏**：多标签管理，标签过多时自动渐隐并支持滚轮滚动与 `Ctrl+Tab` 切换；支持双栏对比、分割线拖拽调整宽度以及视图锁定同步。
+- **界面与交互**：系统光标、图片模式滚轮默认缩放、图片与 PDF 分离的同目录切换逻辑、明暗主题、设置持久化（窗口状态、多图打开模式、PDF 侧栏等）。
+- **系统集成**：安装包可注册全部支持格式与「打开方式」条目，并通过 `VeloThumb.dll` 为资源管理器提供缩略图。
+- **动画与色彩**：GIF / WebP / APNG 动画播放与逐帧浏览；ICC 色彩管理转换为 sRGB。
+
+## 支持格式
+
+- 常见图片：`png` `jpg` `jpeg` `jpe` `jfif` `webp` `gif` `bmp` `ico` `tif` `tiff` `tga` `pnm` `qoi` `dds` `exr` `hdr` 等
+- 新一代格式：`heic` `heif` `avif` `avifs` `jxl`
+- 矢量与设计文件：`svg` `svgz` `eps` `ai` `psd` `psb`
+- 相机 RAW：常见 `dng` / `cr2` / `cr3` / `nef` / `arw` 等
+- 文档：`pdf`
+
+完整扩展名列表由安装脚本与 `src/viewer.rs` 维护。
+
+## 构建
+
+环境要求：
+
+- Windows 10 / 11 x64
+- Rust stable（MSVC 工具链）
+- Windows SDK（`build.rs` 会调用 `rc.exe` 编译图标资源；缺失时会跳过图标资源）
+
+```powershell
+cargo build --release --workspace
+```
+
+或直接运行：
+
+```bat
+build-release.bat
+```
+
+构建产物：
+
+- `target\release\velo.exe`
+- `target\release\VeloThumb.dll`
+
+PDF 渲染依赖的 `pdfium.dll` 已放在 `assets/` 中，并在编译时嵌入可执行文件，运行时无需单独分发。`vendor/gpui_platform_windows` 是为 Windows 系统光标补充而保留的本地补丁依赖。
+
+## 打包安装程序
+
+安装 [Inno Setup 6](https://jrsoftware.org/isinfo.php) 后执行：
+
+```powershell
+ISCC.exe installer\velo.iss
+```
+
+输出文件为 `installer\dist\Velo-Setup-0.1.0.exe`。安装时可选择创建桌面快捷方式，以及注册全部支持格式的关联和资源管理器缩略图。
+
+## 项目结构
+
+```text
+src/                    主程序（GPUI 界面、图片/PDF 查看与渲染、设置、打印）
+thumb/                  VeloThumb.dll（资源管理器缩略图提供程序）
+assets/                 图标资源与内嵌的 pdfium.dll
+installer/velo.iss      Inno Setup 6 安装脚本
+vendor/                 本地修补的 gpui_platform_windows 依赖
+build.rs                Windows 图标与版本资源编译脚本
+```
+
+## 第三方组件
+
+本项目使用了多个开源 Rust crate，完整列表与版本见 `Cargo.toml`、`Cargo.lock`。其中内嵌的 PDFium 使用 BSD-3-Clause 许可证，GPUI 及其平台层遵循各自原始许可证。
+
+## 许可证
+
+本项目采用 [MIT License](LICENSE) 开源。

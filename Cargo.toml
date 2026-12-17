@@ -1,0 +1,52 @@
+[package]
+name = "velo"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "velo"
+path = "src/main.rs"
+
+[dependencies]
+gpui = "0.3"
+gpui_platform = "0.3"
+raw-window-handle = "0.6"
+flate2 = "1"
+image = { version = "0.25", default-features = false, features = [
+    "png", "jpeg", "webp", "gif", "bmp", "ico", "tiff", "tga", "pnm", "qoi", "dds", "exr", "hdr", "ff",
+] }
+resvg = "0.49"
+flashraw = { version = "0.7", default-features = false, features = ["rayon", "simd", "mmap"] }
+heif-oxide = "0.2"
+jxl = "0.8"
+psd = "0.3"
+oxideav-avif = "0.0.20"
+jxl-image-rs-integration = "0.8"
+pdfium-render = "0.9"
+stet = { version = "0.13", default-features = false, features = ["render"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_Controls_Dialogs", "Win32_System_Memory", "Win32_Storage_Xps"] }
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Imaging", "Win32_System_Com"] }
+png = "0.18"
+
+# 补全 Windows 下 Grab / Grabbing（张开手 / 握拳）系统光标支持
+[patch.crates-io]
+gpui_platform_windows = { path = "vendor/gpui_platform_windows" }
+
+[workspace]
+members = [".", "thumb"]
+default-members = ["."]
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+
