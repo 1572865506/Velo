@@ -14,6 +14,7 @@ mod print;
 mod settings;
 mod theme;
 mod tiled;
+mod update;
 mod viewer;
 
 use gpui::{

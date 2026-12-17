@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use std::sync::mpsc::Receiver;
@@ -511,6 +511,58 @@ impl SplitSide {
     }
 }
 
+/// 设置中心里「软件更新」区域的状态
+#[derive(Clone)]
+enum UpdateUi {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(crate::update::UpdateInfo),
+    Downloading {
+        info: crate::update::UpdateInfo,
+        downloaded: u64,
+        total: u64,
+    },
+    Ready {
+        info: crate::update::UpdateInfo,
+        path: PathBuf,
+    },
+    Installing,
+    Failed {
+        msg: String,
+        info: Option<crate::update::UpdateInfo>,
+    },
+}
+
+impl UpdateUi {
+    fn has_badge(&self) -> bool {
+        matches!(
+            self,
+            UpdateUi::Available(_)
+                | UpdateUi::Downloading { .. }
+                | UpdateUi::Ready { .. }
+                | UpdateUi::Failed { info: Some(_), .. }
+        )
+    }
+
+    fn version(&self) -> Option<&str> {
+        match self {
+            UpdateUi::Available(info)
+            | UpdateUi::Downloading { info, .. }
+            | UpdateUi::Ready { info, .. }
+            | UpdateUi::Failed { info: Some(info), .. } => Some(&info.version),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct DownloadShared {
+    downloaded: u64,
+    total: u64,
+    done: Option<Result<PathBuf, String>>,
+}
+
 /// 每个标签页一个全局唯一 id：异步载入回来时用来确认「还是原来那个标签」
 static NEXT_TAB_UID: AtomicU64 = AtomicU64::new(1);
 
@@ -691,6 +743,11 @@ pub struct Velo {
     wheel_zoom: bool,
     zoom_mod: ZoomMod,
     settings_open: bool,
+    update_state: UpdateUi,
+    auto_update: bool,
+    update_gen: u64,
+    update_cancel: Option<Arc<AtomicBool>>,
+    update_auto_started: bool,
     tabs: Vec<Tab>,
     active: usize,
     dragging: bool,
@@ -818,6 +875,11 @@ impl Velo {
             wheel_zoom: prefs.wheel_zoom,
             zoom_mod: prefs.zoom_mod,
             settings_open: false,
+            update_state: UpdateUi::Idle,
+            auto_update: prefs.auto_update,
+            update_gen: 0,
+            update_cancel: None,
+            update_auto_started: false,
             tabs: vec![Tab::empty(prefs.fit)],
             active: 0,
             dragging: false,
@@ -901,6 +963,7 @@ impl Velo {
             wheel_zoom: self.wheel_zoom,
             zoom_mod: self.zoom_mod,
             pdf_sidebar: self.pdf_sidebar_open,
+            auto_update: self.auto_update,
         });
     }
 
@@ -2957,6 +3020,226 @@ fn file_starts_with_pdf(path: &Path) -> bool {
             });
         })
         .detach();
+    }
+
+    // ---------- 软件更新 ----------
+
+    fn schedule_auto_update_check(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(2))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.auto_update && matches!(this.update_state, UpdateUi::Idle) {
+                    this.start_check_update(false, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn start_check_update(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if matches!(
+            self.update_state,
+            UpdateUi::Checking
+                | UpdateUi::Downloading { .. }
+                | UpdateUi::Ready { .. }
+                | UpdateUi::Installing
+        ) {
+            return;
+        }
+        self.update_gen = self.update_gen.wrapping_add(1);
+        let gen = self.update_gen;
+        if let Some(c) = self.update_cancel.take() {
+            c.store(true, Ordering::SeqCst);
+        }
+        self.update_state = UpdateUi::Checking;
+        cx.notify();
+        let task = cx
+            .background_executor()
+            .spawn(async move { crate::update::check_update() });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.update_gen != gen {
+                    return;
+                }
+                match res {
+                    Ok(result) => {
+                        if result.newer {
+                            let version = result.latest.version.clone();
+                            this.update_state = UpdateUi::Available(result.latest);
+                            if !manual {
+                                this.show_toast(
+                                    format!("发现新版本 v{version}，可在设置中心更新"),
+                                    cx,
+                                );
+                            }
+                        } else {
+                            this.update_state = UpdateUi::UpToDate;
+                            if manual {
+                                this.show_toast(
+                                    format!(
+                                        "当前已是最新版本 v{}",
+                                        crate::update::APP_VERSION
+                                    ),
+                                    cx,
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if manual {
+                            this.update_state = UpdateUi::Failed { msg: e, info: None };
+                        } else {
+                            // 启动时自动检查失败不打扰用户
+                            this.update_state = UpdateUi::Idle;
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_download_update(&mut self, info: crate::update::UpdateInfo, cx: &mut Context<Self>) {
+        if matches!(
+            self.update_state,
+            UpdateUi::Downloading { .. } | UpdateUi::Installing
+        ) {
+            return;
+        }
+        self.update_gen = self.update_gen.wrapping_add(1);
+        let gen = self.update_gen;
+        if let Some(c) = self.update_cancel.take() {
+            c.store(true, Ordering::SeqCst);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.update_cancel = Some(cancel.clone());
+        self.update_state = UpdateUi::Downloading {
+            info: info.clone(),
+            downloaded: 0,
+            total: 0,
+        };
+        cx.notify();
+
+        let shared = Arc::new(Mutex::new(DownloadShared::default()));
+        let shared_bg = shared.clone();
+        let info_bg = info.clone();
+        std::thread::spawn(move || {
+            let res = crate::update::download_installer(
+                &info_bg,
+                &cancel,
+                |downloaded, total| {
+                    let mut s = shared_bg.lock().unwrap_or_else(|e| e.into_inner());
+                    s.downloaded = downloaded;
+                    s.total = total;
+                },
+            )
+            .map_err(|e| e.to_string());
+            let mut s = shared_bg.lock().unwrap_or_else(|e| e.into_inner());
+            s.done = Some(res);
+        });
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let (downloaded, total, done) = {
+                    let s = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    (s.downloaded, s.total, s.done.clone())
+                };
+                let mut stop = false;
+                let res = this.update(cx, |this, cx| {
+                    if this.update_gen != gen {
+                        stop = true;
+                        return;
+                    }
+                    if let Some(result) = done {
+                        this.update_cancel = None;
+                        match result {
+                            Ok(path) => {
+                                this.update_state = UpdateUi::Ready {
+                                    info: info.clone(),
+                                    path,
+                                };
+                            }
+                            Err(msg) => {
+                                this.update_state = UpdateUi::Failed {
+                                    msg,
+                                    info: Some(info.clone()),
+                                };
+                            }
+                        }
+                        cx.notify();
+                        stop = true;
+                        return;
+                    }
+                    let changed = if let UpdateUi::Downloading {
+                        downloaded: d,
+                        total: t,
+                        ..
+                    } = &mut this.update_state
+                    {
+                        let ch = *d != downloaded || *t != total;
+                        *d = downloaded;
+                        *t = total;
+                        ch
+                    } else {
+                        false
+                    };
+                    if changed {
+                        cx.notify();
+                    }
+                });
+                if res.is_err() || stop {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn cancel_download_update(&mut self, cx: &mut Context<Self>) {
+        let info = match &self.update_state {
+            UpdateUi::Downloading { info, .. } => Some(info.clone()),
+            _ => None,
+        };
+        let Some(info) = info else { return };
+        self.update_gen = self.update_gen.wrapping_add(1);
+        if let Some(c) = self.update_cancel.take() {
+            c.store(true, Ordering::SeqCst);
+        }
+        self.update_state = UpdateUi::Available(info);
+        cx.notify();
+    }
+
+    fn install_downloaded_update(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if matches!(self.update_state, UpdateUi::Installing) {
+            return;
+        }
+        match crate::update::launch_installer(&path) {
+            Ok(()) => {
+                self.update_state = UpdateUi::Installing;
+                cx.notify();
+                cx.spawn(async move |_this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(1000))
+                        .await;
+                    std::process::exit(0);
+                })
+                .detach();
+            }
+            Err(e) => self.show_toast(format!("无法启动安装程序：{e}"), cx),
+        }
+    }
+
+    fn open_update_page(&mut self, url: &str, cx: &mut Context<Self>) {
+        if let Err(e) = crate::update::open_release_page(url) {
+            self.show_toast(e, cx);
+        }
     }
 
     /// 打印当前内容：PDF 打印所选页（默认全部页），其他格式打印当前旋转 / 通道 / 帧
@@ -5389,6 +5672,16 @@ fn setting_row(pal: crate::theme::Palette, label: &'static str, control: impl In
         .child(control)
 }
 
+fn fmt_update_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 /// 两选一分段控件
 
 fn fit_scale(sw: f32, sh: f32, iw: f32, ih: f32) -> f32 {
@@ -5590,6 +5883,14 @@ fn anim_ctl(
         .child(anim_icon(icon))
 }
 
+impl Drop for Velo {
+    fn drop(&mut self) {
+        if let Some(c) = &self.update_cancel {
+            c.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
 impl Render for Velo {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.did_focus {
@@ -5601,6 +5902,12 @@ impl Render for Velo {
             self.bounds_sub = Some(cx.observe_window_bounds(window, |this, window, _cx| {
                 this.save_window_state(window);
             }));
+        }
+        if !self.update_auto_started {
+            self.update_auto_started = true;
+            if self.auto_update {
+                self.schedule_auto_update_check(cx);
+            }
         }
         let pal = palette(self.mode);
         let dark = self.mode == Mode::Dark;
@@ -6630,16 +6937,37 @@ impl Render for Velo {
                     .child(c::icon_svg(c::ICO_PRINT, 15.0, pal.ink_muted)),
             );
         }
+        let update_badge = self.update_state.has_badge();
+        let settings_tip = match self.update_state.version() {
+            Some(v) => format!("设置中心（Ctrl+,）· 发现新版本 v{v}"),
+            None => "设置中心（Ctrl+,）".to_string(),
+        };
         let titlebar = titlebar
             .child(
-                c::icon_btn(pal, "tb-settings", "⚙")
-                    .when(self.settings_open, |d| d.bg(pal.active).text_color(pal.ink))
-                    .tip("设置中心（Ctrl+,）", dark)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
-                        this.search_focused = false;
-                        this.settings_open = !this.settings_open;
-                        cx.notify();
-                    })),
+                div()
+                    .relative()
+                    .flex_none()
+                    .child(
+                        c::icon_btn(pal, "tb-settings", "⚙")
+                            .when(self.settings_open, |d| d.bg(pal.active).text_color(pal.ink))
+                            .tip(settings_tip, dark)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                this.search_focused = false;
+                                this.settings_open = !this.settings_open;
+                                cx.notify();
+                            })),
+                    )
+                    .when(update_badge, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(px(4.))
+                                .right(px(4.))
+                                .size(px(6.))
+                                .rounded(px(3.))
+                                .bg(pal.danger),
+                        )
+                    }),
             )
             .child(
                 c::win_button(pal, "win-min", "—", false)
@@ -9494,11 +9822,340 @@ impl Render for Velo {
                         })),
                 );
 
+            // ---------- 软件更新 ----------
+            let check_locked = matches!(
+                self.update_state,
+                UpdateUi::Checking
+                    | UpdateUi::Downloading { .. }
+                    | UpdateUi::Ready { .. }
+                    | UpdateUi::Installing
+            );
+            let check_label: &'static str = if matches!(self.update_state, UpdateUi::Checking) {
+                "检查中…"
+            } else {
+                "检查更新"
+            };
+            let update_head = div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(pal.ink_muted)
+                                .child("软件更新"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .text_color(pal.ink_faint)
+                                .child(format!("当前版本 v{}", crate::update::APP_VERSION)),
+                        ),
+                )
+                .child(
+                    c::text_btn(pal, "set-check-update", check_label, false)
+                        .when(check_locked, |d| d.opacity(0.45))
+                        .tip("从 GitHub Releases 检查新版本", dark)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                            if check_locked {
+                                return;
+                            }
+                            this.start_check_update(true, cx);
+                        })),
+                );
+
+            let update_snapshot = self.update_state.clone();
+            let mut update_body = div().flex().flex_col().gap(px(6.));
+            match update_snapshot {
+                UpdateUi::Idle => {
+                    update_body = update_body.child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(pal.ink_faint)
+                            .child("点击「检查更新」获取 GitHub 上的最新版本"),
+                    );
+                }
+                UpdateUi::Checking => {
+                    update_body = update_body.child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(pal.ink_muted)
+                            .child("正在检查更新…"),
+                    );
+                }
+                UpdateUi::UpToDate => {
+                    update_body = update_body.child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(pal.ink_muted)
+                            .child(format!(
+                                "已是最新版本 v{}",
+                                crate::update::APP_VERSION
+                            )),
+                    );
+                }
+                UpdateUi::Available(info) => {
+                    let heading = if info.pub_date.is_empty() {
+                        format!("发现新版本 v{}", info.version)
+                    } else {
+                        format!("发现新版本 v{} · {}", info.version, info.pub_date)
+                    };
+                    let notes = if info.notes.trim().is_empty() {
+                        div()
+                            .text_size(px(10.))
+                            .text_color(pal.ink_muted)
+                            .child("包含功能改进与问题修复")
+                    } else {
+                        div()
+                            .text_size(px(10.))
+                            .text_color(pal.ink_muted)
+                            .line_clamp(3)
+                            .child(info.notes.clone())
+                    };
+                    let info_dl = info.clone();
+                    let info_page = info.clone();
+                    update_body = update_body
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(pal.accent)
+                                .child(heading),
+                        )
+                        .child(notes)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    c::text_btn(pal, "set-download-update", "下载并安装", true)
+                                        .tip("下载安装包并通过 SHA-256 校验", dark)
+                                        .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                            this.start_download_update(info_dl.clone(), cx);
+                                        })),
+                                )
+                                .child(
+                                    c::text_btn(pal, "set-release-page", "发布页", false)
+                                        .tip("在浏览器中打开 GitHub Release 页面", dark)
+                                        .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                            this.open_update_page(&info_page.page, cx);
+                                        })),
+                                ),
+                        );
+                }
+                UpdateUi::Downloading {
+                    info,
+                    downloaded,
+                    total,
+                } => {
+                    let pct = if total > 0 {
+                        ((downloaded as f64 / total as f64) * 100.0)
+                            .clamp(0.0, 100.0)
+                            .round() as u32
+                    } else {
+                        0
+                    };
+                    let frac = if total > 0 {
+                        (downloaded as f32 / total as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let prog_text = if total > 0 {
+                        format!(
+                            "{}% · {} / {}",
+                            pct,
+                            fmt_update_bytes(downloaded),
+                            fmt_update_bytes(total)
+                        )
+                    } else {
+                        format!("已下载 {}", fmt_update_bytes(downloaded))
+                    };
+                    let bar_w = ((crate::SETTINGS_W - 24.0) * frac).max(0.0);
+                    update_body = update_body
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(pal.accent)
+                                .child(format!("正在下载 v{}…", info.version)),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(4.))
+                                .rounded(px(2.))
+                                .bg(pal.pane_alt)
+                                .overflow_hidden()
+                                .child(div().h(px(4.)).w(px(bar_w)).bg(pal.accent)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .text_color(pal.ink_faint)
+                                        .child(prog_text),
+                                )
+                                .child(
+                                    c::text_btn(pal, "set-cancel-update", "取消", false)
+                                        .tip("取消本次下载", dark)
+                                        .on_click(cx.listener(
+                                            |this, _: &ClickEvent, _w, cx| {
+                                                this.cancel_download_update(cx);
+                                            },
+                                        )),
+                                ),
+                        );
+                }
+                UpdateUi::Ready { info, path } => {
+                    let path_install = path.clone();
+                    let info_page = info.clone();
+                    update_body = update_body
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(pal.accent)
+                                .child(format!(
+                                    "v{} 已下载并通过 SHA-256 校验",
+                                    info.version
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    c::text_btn(pal, "set-install-update", "重启并安装", true)
+                                        .tip("退出 Velo 并静默安装新版本，安装完成后自动启动", dark)
+                                        .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                            this.install_downloaded_update(path_install.clone(), cx);
+                                        })),
+                                )
+                                .child(
+                                    c::text_btn(pal, "set-release-page-2", "发布页", false)
+                                        .tip("在浏览器中打开 GitHub Release 页面", dark)
+                                        .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                            this.open_update_page(&info_page.page, cx);
+                                        })),
+                                ),
+                        );
+                }
+                UpdateUi::Installing => {
+                    update_body = update_body.child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(pal.ink_muted)
+                            .child("正在启动安装程序，Velo 将自动退出并重启…"),
+                    );
+                }
+                UpdateUi::Failed { msg, info } => {
+                    update_body = update_body.child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(pal.danger)
+                            .line_clamp(3)
+                            .child(msg),
+                    );
+                    if let Some(info) = info {
+                        let info_retry = info.clone();
+                        let info_page = info.clone();
+                        update_body = update_body.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    c::text_btn(pal, "set-retry-download", "重试下载", true)
+                                        .tip("重新下载并校验安装包", dark)
+                                        .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                            this.start_download_update(info_retry.clone(), cx);
+                                        })),
+                                )
+                                .child(
+                                    c::text_btn(pal, "set-release-page-3", "发布页", false)
+                                        .tip("在浏览器中打开 GitHub Release 页面", dark)
+                                        .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                            this.open_update_page(&info_page.page, cx);
+                                        })),
+                                ),
+                        );
+                    } else {
+                        update_body = update_body.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    c::text_btn(pal, "set-recheck-update", "重新检查", true)
+                                        .on_click(cx.listener(
+                                            |this, _: &ClickEvent, _w, cx| {
+                                                this.start_check_update(true, cx);
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    c::text_btn(pal, "set-release-page-4", "发布页", false)
+                                        .tip("在浏览器中打开 GitHub Releases 页面", dark)
+                                        .on_click(cx.listener(
+                                            |this, _: &ClickEvent, _w, cx| {
+                                                this.open_update_page("", cx);
+                                            },
+                                        )),
+                                ),
+                        );
+                    }
+                }
+            }
+            let auto_row = div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .pt(px(1.))
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(pal.ink_faint)
+                        .child("启动时自动检查更新"),
+                )
+                .child(
+                    c::toggle(pal, "set-auto-update", self.auto_update)
+                        .tip("启动约 2 秒后在后台检查 GitHub Releases；发现新版本会在设置按钮上显示红点", dark)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                            this.auto_update = !this.auto_update;
+                            this.persist();
+                            cx.notify();
+                        })),
+                );
+            let update_block = div()
+                .px(px(12.))
+                .py(px(10.))
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .border_b_1()
+                .border_color(pal.hairline)
+                .child(update_head)
+                .child(update_body)
+                .child(auto_row);
+
+            let max_card_h = (f32::from(vp.height) - crate::TITLEBAR_H - 16.0).max(200.0);
             let card = div()
+                .id("settings-card")
+                .occlude()
                 .absolute()
                 .top(px(crate::TITLEBAR_H + 4.))
                 .right(px(10.))
                 .w(px(crate::SETTINGS_W))
+                .max_h(px(max_card_h))
                 .flex()
                 .flex_col()
                 .rounded(px(10.))
@@ -9506,6 +10163,7 @@ impl Render for Velo {
                 .border_1()
                 .border_color(pal.border)
                 .overflow_hidden()
+                .overflow_y_scroll()
                 .child(
                     div()
                         .flex()
@@ -9552,7 +10210,7 @@ impl Render for Velo {
             } else {
                 card
             };
-            let card = card.child(
+            let card = card.child(update_block).child(
                 div()
                     .px(px(12.))
                     .py(px(9.))

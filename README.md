@@ -13,6 +13,7 @@ Velo 是一个面向 Windows 的轻量看图与 PDF 文档查看器，使用 Rus
 - **标签与分栏**：多标签管理，标签过多时自动渐隐并支持滚轮滚动与 `Ctrl+Tab` 切换；支持双栏对比、分割线拖拽调整宽度以及视图锁定同步。
 - **界面与交互**：系统光标、图片模式滚轮默认缩放、图片与 PDF 分离的同目录切换逻辑、明暗主题、设置持久化（窗口状态、多图打开模式、PDF 侧栏等）。
 - **系统集成**：安装包可注册全部支持格式与「打开方式」条目，并通过 `VeloThumb.dll` 为资源管理器提供缩略图。
+- **软件更新**：设置中心支持手动检查更新，默认启动时也会在后台自动检查；发现新版本后可下载安装包、校验 SHA-256 并静默安装重启。
 - **动画与色彩**：GIF / WebP / APNG 动画播放与逐帧浏览；ICC 色彩管理转换为 sRGB。
 
 ## 支持格式
@@ -58,12 +59,24 @@ PDF 渲染依赖的 `pdfium.dll` 已放在 `assets/` 中，并在编译时嵌入
 ISCC.exe installer\velo.iss
 ```
 
-输出文件为 `installer\dist\Velo-Setup-0.1.0.exe`。安装时可选择创建桌面快捷方式，以及注册全部支持格式的关联和资源管理器缩略图。
+输出文件为 `installer\dist\Velo-Setup-<版本号>.exe`。安装时可选择创建桌面快捷方式，以及注册全部支持格式的关联和资源管理器缩略图。
+
+## 软件更新
+
+Velo 通过 GitHub Releases 检查更新：设置中心可手动检查，默认启动约 2 秒后也会在后台检查（可在设置中心关闭）。发现新版本后可下载安装包、校验 SHA-256，然后退出应用、静默安装并自动重启。
+
+发布新版本时，请同步更新 `Cargo.toml` 与 `installer/velo.iss` 的版本号，并在 GitHub Release 中上传以下附件：
+
+- `Velo-Setup-<版本号>.exe`
+- `Velo-Setup-<版本号>.exe.sha256`
+- `update.json`（字段：`version`、`pub_date`、`notes`、`installer`、`sha256`、`page`）
+
+客户端固定读取 `https://github.com/1572865506/Velo/releases/latest/download/update.json`，更新下载地址按 `releases/download/v<版本号>/<installer>` 拼接，因此需要发布正式 Release（不能是 Draft / Pre-release）。
 
 ## 项目结构
 
 ```text
-src/                    主程序（GPUI 界面、图片/PDF 查看与渲染、设置、打印）
+src/                    主程序（GPUI 界面、图片/PDF 查看与渲染、设置、打印、更新）
 thumb/                  VeloThumb.dll（资源管理器缩略图提供程序）
 assets/                 图标资源与内嵌的 pdfium.dll
 installer/velo.iss      Inno Setup 6 安装脚本

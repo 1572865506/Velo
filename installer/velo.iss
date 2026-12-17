@@ -4,8 +4,8 @@
 [Setup]
 AppId={{B7F3C2A1-5E6D-4C8B-9A71-2F0D4E6C8B13}
 AppName=Velo
-AppVersion=0.1.0
-AppVerName=Velo 0.1.0
+AppVersion=0.1.1
+AppVerName=Velo 0.1.1
 AppPublisher=Velo
 DefaultDirName={localappdata}\Programs\Velo
 DefaultGroupName=Velo
@@ -14,7 +14,7 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=dist
-OutputBaseFilename=Velo-Setup-0.1.0
+OutputBaseFilename=Velo-Setup-0.1.1
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
@@ -22,7 +22,7 @@ ChangesAssociations=yes
 CloseApplications=yes
 SetupLogging=yes
 UninstallDisplayIcon={app}\Velo.exe
-VersionInfoVersion=0.1.0.0
+VersionInfoVersion=0.1.1.0
 VersionInfoDescription=Velo Installer
 VersionInfoProductName=Velo
 SetupIconFile=..\assets\velo.ico
@@ -44,6 +44,8 @@ Name: "{autodesktop}\Velo"; Filename: "{app}\Velo.exe"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\Velo.exe"; Description: "Launch Velo"; Flags: nowait postinstall skipifsilent
+; 软件内自动更新走静默安装：安装完成后自动启动新版
+Filename: "{app}\Velo.exe"; Flags: nowait; Check: WizardSilent
 Filename: "{sys}\ie4uinit.exe"; Parameters: "-show"; Flags: runhidden waituntilterminated; Tasks: fileassoc
 
 [Registry]

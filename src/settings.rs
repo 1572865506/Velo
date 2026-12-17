@@ -57,6 +57,8 @@ pub struct Prefs {
     pub zoom_mod: ZoomMod,
     /// PDF 左侧栏（目录/书签/缩略图）是否展开
     pub pdf_sidebar: bool,
+    /// 启动时自动在后台检查更新
+    pub auto_update: bool,
 }
 
 impl Default for Prefs {
@@ -69,6 +71,7 @@ impl Default for Prefs {
             wheel_zoom: true,
             zoom_mod: ZoomMod::Ctrl,
             pdf_sidebar: true,
+            auto_update: true,
         }
     }
 }
@@ -254,6 +257,7 @@ pub fn load() -> Prefs {
             "info" => p.info = on,
             "wheel_zoom" => p.wheel_zoom = on,
             "pdf_sidebar" => p.pdf_sidebar = on,
+            "auto_update" => p.auto_update = on,
             "wheel_default" => {
                 if v.trim() == "zoom" {
                     has_wheel_default = true;
@@ -281,14 +285,15 @@ pub fn save(p: Prefs) {
         let _ = std::fs::create_dir_all(dir);
     }
     let text = format!(
-        "# Velo 设置（1=开 0=关）\ndark={}\ntabs={}\nfit={}\ninfo={}\nwheel_zoom={}\nwheel_default=zoom\nzoom_mod={}\npdf_sidebar={}\n",
+        "# Velo 设置（1=开 0=关）\ndark={}\ntabs={}\nfit={}\ninfo={}\nwheel_zoom={}\nwheel_default=zoom\nzoom_mod={}\npdf_sidebar={}\nauto_update={}\n",
         p.dark as u8,
         p.tabs as u8,
         p.fit as u8,
         p.info as u8,
         p.wheel_zoom as u8,
         p.zoom_mod.as_str(),
-        p.pdf_sidebar as u8
+        p.pdf_sidebar as u8,
+        p.auto_update as u8
     );
     let _ = std::fs::write(file, text);
 }
