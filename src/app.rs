@@ -449,6 +449,13 @@ enum CtxAction {
     SelectAllText,
     ToggleBookmark,
     OcrCurrent,
+    OcrTranslateZh,
+    OcrTranslateEn,
+    OcrTranslateJa,
+    OcrTranslateKo,
+    OcrToggleTranslation,
+    OcrToggleOverlay,
+    OcrCopyText,
 }
 
 /// 图片轻量编辑会话（裁切 / 旋转 / 翻转，保存后写回文件）
@@ -605,6 +612,7 @@ enum OcrUi {
         elapsed_ms: u128,
         model: String,
         tab_uid: u64,
+        path: Option<PathBuf>,
         /// OCR 时的 PDF 页号（图片为 None）
         page: Option<usize>,
         rot: u16,
@@ -689,6 +697,7 @@ struct OcrOverlayLine {
 #[derive(Clone)]
 struct OcrOverlaySnap {
     tab_uid: u64,
+    path: Option<PathBuf>,
     page: Option<usize>,
     rot: u16,
     lines: Vec<OcrOverlayLine>,
@@ -697,6 +706,7 @@ struct OcrOverlaySnap {
 
 fn build_ocr_overlay(
     tab_uid: u64,
+    path: Option<&Path>,
     page: Option<usize>,
     rot: u16,
     lines: &[crate::ocr::OcrLine],
@@ -720,6 +730,7 @@ fn build_ocr_overlay(
         .collect();
     OcrOverlaySnap {
         tab_uid,
+        path: path.map(Path::to_path_buf),
         page,
         rot,
         lines,
@@ -1028,7 +1039,6 @@ pub struct Velo {
     ocr_model_state: OcrModelState,
     ocr_model_gen: u64,
     ocr_model_cancel: Option<Arc<AtomicBool>>,
-    ocr_panel_open: bool,
     ocr_ui: OcrUi,
     ocr_gen: u64,
     /// OCR 结果覆盖原文渲染
@@ -1172,7 +1182,6 @@ impl Velo {
             ocr_model_state: OcrModelState::Idle,
             ocr_model_gen: 0,
             ocr_model_cancel: None,
-            ocr_panel_open: false,
             ocr_ui: OcrUi::Idle,
             ocr_gen: 0,
             ocr_overlay: None,
@@ -3638,6 +3647,85 @@ fn file_starts_with_pdf(path: &Path) -> bool {
         }
     }
 
+    /// 复制当前标签为另一份独立标签（共享已解码贴图与 PDF 文档状态），用于 OCR 分栏副本。
+    fn clone_tab_for_ocr(&self, slot: usize) -> Option<Tab> {
+        let src = self.tabs.get(slot)?;
+        let mut t = Tab::empty(src.fit);
+        t.path = src.path.clone();
+        t.siblings = src.siblings.clone();
+        t.index = src.index;
+        t.rot = src.rot;
+        t.chan = src.chan;
+        t.fit = src.fit;
+        t.zoom = src.zoom;
+        t.pan = src.pan;
+        t.loaded = src.loaded.clone();
+        t.stats = src.stats.clone();
+        t.view = src.view.clone();
+        t.error = src.error.clone();
+        t.pdf = src.pdf.clone();
+        t.pdf_page = src.pdf_page;
+        t.pdf_scroll = src.pdf_scroll;
+        t.pdf_bookmarks = src.pdf_bookmarks.clone();
+        if let Some(st) = &src.pdf {
+            let pages = st.pages;
+            t.pdf_pages = src.pdf_pages.clone();
+            if t.pdf_pages.len() != pages {
+                t.pdf_pages = vec![None; pages];
+            }
+            t.pdf_pages_doc = st.id;
+            t.thumbs = src.thumbs.clone();
+            if t.thumbs.len() != pages {
+                t.thumbs = vec![None; pages];
+            }
+            t.thumb_doc = st.id;
+            t.pdf_text = src.pdf_text.clone();
+            if t.pdf_text.len() != pages {
+                t.pdf_text = vec![None; pages];
+            }
+            t.pdf_text_doc = st.id;
+        }
+        if let Some(loaded) = &src.loaded {
+            t.tiled = loaded.tiled.as_ref().map(|s| TiledState::new(s.clone()));
+        }
+        Some(t)
+    }
+
+    /// 确保 OCR 结果有一个独立的副本标签显示在分栏另一侧。
+    /// 返回副本所在下标（若当前标签本身就是 OCR 副本则直接返回当前下标）。
+    fn ensure_ocr_copy_tab(&mut self, cx: &mut Context<Self>) -> Option<usize> {
+        let source_slot = self.active.min(self.tabs.len().saturating_sub(1));
+        let source_uid = self.tabs.get(source_slot)?.uid;
+        if self
+            .ocr_overlay
+            .as_ref()
+            .is_some_and(|o| o.tab_uid == source_uid)
+        {
+            return Some(source_slot);
+        }
+        // 同一时间只保留一个 OCR 副本，重新识别前清理旧的副本标签
+        if let Some(old_uid) = self.ocr_overlay.as_ref().map(|o| o.tab_uid) {
+            if let Some(old_idx) = self.tabs.iter().position(|t| t.uid == old_uid) {
+                self.close_tab(old_idx, cx);
+            }
+        }
+        let source_slot = self.tabs.iter().position(|t| t.uid == source_uid)?;
+        let copy = self.clone_tab_for_ocr(source_slot)?;
+        self.tabs.push(copy);
+        let copy_slot = self.tabs.len() - 1;
+        self.split_on = true;
+        self.split_focus = SplitSide::Right;
+        self.split_other = source_slot;
+        self.active = copy_slot;
+        self.split_lock = true;
+        self.dragging = false;
+        self.drag_side = None;
+        self.split_resizing = false;
+        self.pdf_hover_text = false;
+        self.reset_search_results();
+        Some(copy_slot)
+    }
+
     fn start_ocr_current(&mut self, cx: &mut Context<Self>) {
         if self.ocr_ui.is_running() {
             return;
@@ -3648,7 +3736,6 @@ fn file_starts_with_pdf(path: &Path) -> bool {
             .filter(|id| crate::ocr::is_installed(id))
             .or_else(crate::ocr::active_model);
         let Some(model_id) = model_id else {
-            self.ocr_panel_open = false;
             self.settings_open = true;
             self.show_toast("请先在设置中心下载并安装 OCR 模型插件".to_string(), cx);
             cx.notify();
@@ -3657,34 +3744,41 @@ fn file_starts_with_pdf(path: &Path) -> bool {
         if self.cur().loaded.is_none() && self.cur().pdf.is_none() {
             return;
         }
-        let tab = self.cur();
-        let label = if tab.pdf.is_some() {
-            format!("{} · 第 {} 页", tab.name(), tab.pdf_page + 1)
-        } else {
-            tab.name()
-        };
-        let job = if let Some(st) = tab.pdf.as_ref() {
-            OcrJob::Pdf {
-                state: st.clone(),
-                page: tab.pdf_page,
-                rot: tab.rot,
-            }
-        } else if let Some(path) = tab.path.clone() {
-            OcrJob::Image {
-                path,
-                rot: tab.rot,
-            }
-        } else {
+        self.settings_open = false;
+        let Some(copy_slot) = self.ensure_ocr_copy_tab(cx) else {
             return;
         };
-        let ocr_page = tab.pdf.as_ref().map(|_| tab.pdf_page);
-        let tab_uid = tab.uid;
-        let ocr_rot = tab.rot;
-        self.ocr_gen = self.ocr_gen.wrapping_add(1);
-        let gen = self.ocr_gen;
+        let (tab_uid, ocr_path, label, job, ocr_page, ocr_rot) = {
+            let tab = &self.tabs[copy_slot];
+            let label = if tab.pdf.is_some() {
+                format!("{} · 第 {} 页", tab.name(), tab.pdf_page + 1)
+            } else {
+                tab.name()
+            };
+            let job = if let Some(st) = tab.pdf.as_ref() {
+                OcrJob::Pdf {
+                    state: st.clone(),
+                    page: tab.pdf_page,
+                    rot: tab.rot,
+                }
+            } else if let Some(path) = tab.path.clone() {
+                OcrJob::Image {
+                    path,
+                    rot: tab.rot,
+                }
+            } else {
+                return;
+            };
+            (
+                tab.uid,
+                tab.path.clone(),
+                label,
+                job,
+                tab.pdf.as_ref().map(|_| tab.pdf_page),
+                tab.rot,
+            )
+        };
         self.ocr_active = Some(model_id.clone());
-        self.settings_open = false;
-        self.ocr_panel_open = true;
         // 新一轮识别作废之前的覆盖层与翻译请求
         if let Some(c) = &self.ocr_translate_cancel {
             c.store(true, Ordering::SeqCst);
@@ -3695,6 +3789,8 @@ fn file_starts_with_pdf(path: &Path) -> bool {
         self.ocr_show_translation = false;
         self.ocr_overlay_on = false;
         self.ocr_overlay = None;
+        self.ocr_gen = self.ocr_gen.wrapping_add(1);
+        let gen = self.ocr_gen;
         self.ocr_ui = OcrUi::Running {
             label: label.clone(),
         };
@@ -3758,14 +3854,24 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                             };
                             this.ocr_target = default_target.to_string();
                             this.ocr_show_translation = false;
+                            this.ocr_overlay_on = !res.lines.is_empty();
                             this.ocr_overlay = Some(build_ocr_overlay(
                                 tab_uid,
+                                ocr_path.as_deref(),
                                 ocr_page,
                                 ocr_rot,
                                 &res.lines,
                                 None,
                                 false,
                             ));
+                            if line_count > 0 {
+                                this.show_toast(
+                                    format!("识别到 {line_count} 行，已覆盖到副本"),
+                                    cx,
+                                );
+                            } else {
+                                this.show_toast("未识别到文字".to_string(), cx);
+                            }
                             OcrUi::Done {
                                 label: label.clone(),
                                 text: res.text,
@@ -3774,16 +3880,20 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                                 elapsed_ms: res.elapsed_ms,
                                 model: res.model_name,
                                 tab_uid,
+                                path: ocr_path.clone(),
                                 page: ocr_page,
                                 rot: ocr_rot,
                                 translation: None,
                                 translated_target: None,
                             }
                         }
-                        Err(msg) => OcrUi::Failed {
-                            label: label.clone(),
-                            msg,
-                        },
+                        Err(msg) => {
+                            this.show_toast(format!("识别失败：{msg}"), cx);
+                            OcrUi::Failed {
+                                label: label.clone(),
+                                msg,
+                            }
+                        }
                     };
                     cx.notify();
                     stop = true;
@@ -3802,11 +3912,13 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                 lines,
                 translation,
                 tab_uid,
+                path,
                 page,
                 rot,
                 ..
             } => Some(build_ocr_overlay(
                 *tab_uid,
+                path.as_deref(),
                 *page,
                 *rot,
                 lines,
@@ -3818,8 +3930,8 @@ fn file_starts_with_pdf(path: &Path) -> bool {
         self.ocr_overlay = overlay;
     }
 
-    fn close_ocr_panel(&mut self) {
-        self.ocr_panel_open = false;
+    /// 关闭 OCR 副本 / 清理覆盖与翻译状态
+    fn reset_ocr_state(&mut self) {
         self.ocr_ui = OcrUi::Idle;
         self.ocr_gen = self.ocr_gen.wrapping_add(1);
         if let Some(c) = &self.ocr_translate_cancel {
@@ -3877,6 +3989,34 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                 return;
             }
             self.ocr_overlay_on = !self.ocr_overlay_on;
+            cx.notify();
+        }
+    }
+
+    fn translate_ocr_to(&mut self, target: &str, cx: &mut Context<Self>) {
+        if self.ocr_translating {
+            self.show_toast("正在翻译中…".to_string(), cx);
+            return;
+        }
+        self.set_ocr_target(target, cx);
+        self.start_ocr_translate(cx);
+    }
+
+    fn copy_ocr_text(&mut self, cx: &mut Context<Self>) {
+        if let OcrUi::Done {
+            text, translation, ..
+        } = &self.ocr_ui
+        {
+            let shown = if self.ocr_show_translation {
+                translation
+                    .as_ref()
+                    .map(|v| v.join("\n"))
+                    .unwrap_or_else(|| text.clone())
+            } else {
+                text.clone()
+            };
+            cx.write_to_clipboard(ClipboardItem::new_string(shown));
+            self.show_toast("已复制识别文字".to_string(), cx);
             cx.notify();
         }
     }
@@ -4495,6 +4635,7 @@ fn file_starts_with_pdf(path: &Path) -> bool {
 
     fn close_tab(&mut self, i: usize, cx: &mut Context<Self>) {
         self.clear_prefetches(cx);
+        let removed_uid = self.tabs.get(i).map(|t| t.uid);
         let removed_images = if self.tabs.is_empty() {
             Vec::new()
         } else if self.tabs.len() <= 1 {
@@ -4533,6 +4674,13 @@ fn file_starts_with_pdf(path: &Path) -> bool {
             if self.split_other >= self.tabs.len() {
                 self.split_other = self.tabs.len() - 1;
             }
+        }
+        if self
+            .ocr_overlay
+            .as_ref()
+            .is_some_and(|o| Some(o.tab_uid) == removed_uid)
+        {
+            self.reset_ocr_state();
         }
         let keep = self.keep_image_ids_excluding(None, &[]);
         self.release_images_except(removed_images, &keep, cx);
@@ -5038,6 +5186,48 @@ fn file_starts_with_pdf(path: &Path) -> bool {
         let sep = || (String::new(), None);
         let mut items: Vec<(String, Option<CtxAction>)> = Vec::new();
         let tab = self.cur();
+        let ocr_here = self.ocr_overlay.as_ref().is_some_and(|o| {
+            o.tab_uid == tab.uid && o.path == tab.path
+        });
+        let ocr_has_lines = matches!(&self.ocr_ui, OcrUi::Done { lines, .. } if !lines.is_empty());
+        let ocr_translated = matches!(&self.ocr_ui, OcrUi::Done { translation: Some(_), .. });
+        let push_ocr_translate_items = |items: &mut Vec<(String, Option<CtxAction>)>| {
+            if !(ocr_here && ocr_has_lines) {
+                return;
+            }
+            items.push((
+                if self.ocr_show_translation && ocr_translated {
+                    "复制译文".into()
+                } else {
+                    "复制识别文字".into()
+                },
+                Some(CtxAction::OcrCopyText),
+            ));
+            if ocr_translated {
+                items.push((
+                    if self.ocr_show_translation {
+                        "显示 OCR 原文".into()
+                    } else {
+                        "显示译文".into()
+                    },
+                    Some(CtxAction::OcrToggleTranslation),
+                ));
+            }
+            items.push((
+                if self.ocr_overlay_on {
+                    "隐藏 OCR 覆盖".into()
+                } else {
+                    "显示 OCR 覆盖".into()
+                },
+                Some(CtxAction::OcrToggleOverlay),
+            ));
+            if !self.ocr_translating {
+                items.push(("翻译为中文".into(), Some(CtxAction::OcrTranslateZh)));
+                items.push(("翻译为 English".into(), Some(CtxAction::OcrTranslateEn)));
+                items.push(("翻译为日本語".into(), Some(CtxAction::OcrTranslateJa)));
+                items.push(("翻译为한국어".into(), Some(CtxAction::OcrTranslateKo)));
+            }
+        };
         if let Some(edit) = tab.edit.as_ref() {
             if edit.crop_mode {
                 items.push(("应用裁切".into(), Some(CtxAction::EditApplyCrop)));
@@ -5079,6 +5269,7 @@ fn file_starts_with_pdf(path: &Path) -> bool {
             items.push(("复制选中文本（Ctrl+C）".into(), Some(CtxAction::CopyText)));
             items.push(("全选当前页文本（Ctrl+A）".into(), Some(CtxAction::SelectAllText)));
             items.push(("OCR 识别当前页（Ctrl+Shift+O）".into(), Some(CtxAction::OcrCurrent)));
+            push_ocr_translate_items(&mut items);
             items.push(sep());
             items.push(("适应窗口".into(), Some(CtxAction::Fit)));
             items.push(("实际大小 1:1".into(), Some(CtxAction::ActualSize)));
@@ -5104,6 +5295,7 @@ fn file_starts_with_pdf(path: &Path) -> bool {
             items.push(("向右旋转 90°".into(), Some(CtxAction::RotateCw)));
             items.push(("向左旋转 90°".into(), Some(CtxAction::RotateCcw)));
             items.push(("OCR 识别图片文字（Ctrl+Shift+O）".into(), Some(CtxAction::OcrCurrent)));
+            push_ocr_translate_items(&mut items);
             items.push(("编辑图片".into(), Some(CtxAction::ToggleEdit)));
             items.push((
                 if self.info_open { "隐藏图片信息".into() } else { "显示图片信息".into() },
@@ -5161,6 +5353,13 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                 self.toggle_pdf_bookmark(page, cx);
             }
             CtxAction::OcrCurrent => self.start_ocr_current(cx),
+            CtxAction::OcrTranslateZh => self.translate_ocr_to("zh-CN", cx),
+            CtxAction::OcrTranslateEn => self.translate_ocr_to("en", cx),
+            CtxAction::OcrTranslateJa => self.translate_ocr_to("ja", cx),
+            CtxAction::OcrTranslateKo => self.translate_ocr_to("ko", cx),
+            CtxAction::OcrToggleTranslation => self.toggle_ocr_text_mode(cx),
+            CtxAction::OcrToggleOverlay => self.toggle_ocr_overlay(cx),
+            CtxAction::OcrCopyText => self.copy_ocr_text(cx),
         }
         cx.notify();
     }
@@ -5490,6 +5689,16 @@ fn file_starts_with_pdf(path: &Path) -> bool {
         pal: crate::theme::Palette,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
+        let pane_uid = self.tabs.get(slot).map(|t| t.uid).unwrap_or(0);
+        let pane_path = self.tabs.get(slot).and_then(|t| t.path.clone());
+        let pane_rot = self.tabs.get(slot).map(|t| t.rot).unwrap_or(0);
+        let pane_ocr = if self.ocr_overlay_on && !self.settings_open {
+            self.ocr_overlay.clone().filter(|o| {
+                o.tab_uid == pane_uid && o.path == pane_path && o.rot == pane_rot
+            })
+        } else {
+            None
+        };
         // 大图分块渲染：先为这一侧画布发起当前可见区域的解码请求，再取快照绘制
         {
             let pre = self.tabs.get(slot).and_then(|t| {
@@ -5589,6 +5798,13 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                         );
                     }
                 }
+                if let Some(ov) = pane_ocr.as_ref() {
+                    if ov.page == Some(page) {
+                        for d in ocr_overlay_children(ov, w, h) {
+                            pg = pg.child(d);
+                        }
+                    }
+                }
                 body = body.child(pg);
             } else {
                 let (boxes, total_h) = pdf_cont_layout(&pdf.page_sizes, tab.zoom, pane_w, pane_h, tab.rot);
@@ -5646,6 +5862,13 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                                     .h(px(((r[3] - r[1]) * h).max(1.0)))
                                     .bg(gpui::rgba(0x3b82f666)),
                             );
+                        }
+                    }
+                    if let Some(ov) = pane_ocr.as_ref() {
+                        if ov.page == Some(i) {
+                            for d in ocr_overlay_children(ov, w, h) {
+                                pg = pg.child(d);
+                            }
                         }
                     }
                     body = body.child(pg);
@@ -5741,6 +5964,13 @@ fn file_starts_with_pdf(path: &Path) -> bool {
             } else {
                 img_box = img_box.child(img(im).size_full().object_fit(ObjectFit::Fill));
             }
+            if let Some(ov) = pane_ocr.as_ref() {
+                if ov.page.is_none() {
+                    for d in ocr_overlay_children(ov, dw, dh) {
+                        img_box = img_box.child(d);
+                    }
+                }
+            }
             body = body.child(img_box);
         } else if let Some(err) = &tab.error {
             body = body.child(
@@ -5772,6 +6002,7 @@ fn file_starts_with_pdf(path: &Path) -> bool {
         let pdf_tab = tab.pdf.is_some();
         let dragging_here = self.dragging && self.drag_side == Some(side);
         let text_hover = pdf_tab && !editing_tab && (self.pdf_selecting || self.pdf_hover_text);
+        let hide_pane_badge = self.ocr_overlay_on && self.ocr_overlay.is_some();
         let mut pane = div()
             .id(if matches!(side, SplitSide::Left) {
                 "split-pane-left"
@@ -5817,38 +6048,44 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                 |d| d.cursor_grab(),
             )
             .child(body)
-            .child(
-                div()
-                    .absolute()
-                    .left(px(8.))
-                    .top(px(8.))
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .max_w(px((pane_w - 16.0).max(40.0)))
-                    .px(px(7.))
-                    .py(px(3.))
-                    .rounded(px(6.))
-                    .bg(pal.pane.opacity(0.92))
-                    .border_1()
-                    .border_color(if focused { pal.accent } else { pal.hairline })
-                    .child(
-                        div()
-                            .flex_none()
-                            .size(px(5.))
-                            .rounded(px(2.5))
-                            .bg(if focused { pal.accent } else { pal.ink_faint }),
-                    )
-                    .child(
-                        div()
-                            .min_w(px(0.))
-                            .text_size(px(10.))
-                            .text_color(if focused { pal.ink } else { pal.ink_muted })
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .child(format!("{} · {}", if focused { "聚焦" } else { "对比" }, name)),
-                    ),
-            )
+            .when(!hide_pane_badge, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left(px(8.))
+                        .top(px(8.))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .max_w(px((pane_w - 16.0).max(40.0)))
+                        .px(px(7.))
+                        .py(px(3.))
+                        .rounded(px(6.))
+                        .bg(pal.pane.opacity(0.92))
+                        .border_1()
+                        .border_color(if focused { pal.accent } else { pal.hairline })
+                        .child(
+                            div()
+                                .flex_none()
+                                .size(px(5.))
+                                .rounded(px(2.5))
+                                .bg(if focused { pal.accent } else { pal.ink_faint }),
+                        )
+                        .child(
+                            div()
+                                .min_w(px(0.))
+                                .text_size(px(10.))
+                                .text_color(if focused { pal.ink } else { pal.ink_muted })
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .child(format!(
+                                    "{} · {}",
+                                    if focused { "聚焦" } else { "对比" },
+                                    name
+                                )),
+                        ),
+                )
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, _w, cx| {
@@ -5927,6 +6164,8 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                 cx.listener(move |this, event: &gpui::MouseDownEvent, _w, cx| {
                     cx.stop_propagation();
                     this.blur_inputs(cx);
+                    // 先让右键所在侧获得焦点，右键菜单才会针对这一栏的 OCR 副本
+                    this.focus_split_side(side, cx);
                     this.context_menu =
                         Some((f32::from(event.position.x), f32::from(event.position.y)));
                     cx.notify();
@@ -6978,9 +7217,10 @@ impl Render for Velo {
         let cur_tab_uid = self.cur().uid;
         let ocr_overlay_snap: Option<OcrOverlaySnap> =
             if self.ocr_overlay_on && !self.split_on && !self.settings_open {
+                let cur_path = self.cur().path.clone();
                 self.ocr_overlay
                     .clone()
-                    .filter(|o| o.tab_uid == cur_tab_uid && o.rot == rot)
+                    .filter(|o| o.tab_uid == cur_tab_uid && o.path == cur_path && o.rot == rot)
             } else {
                 None
             };
@@ -7702,7 +7942,7 @@ impl Render for Velo {
                     pal,
                     "tb-ocr",
                     if ocr_running { "识别中…" } else { "OCR" },
-                    ocr_running || self.ocr_panel_open,
+                    ocr_running || self.ocr_overlay_on,
                 )
                 .tip("识别当前图片 / PDF 当前页的文字（Ctrl+Shift+O）", dark)
                 .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
@@ -10399,9 +10639,6 @@ impl Render for Velo {
                 } else if this.settings_open {
                     this.settings_open = false;
                     cx.notify();
-                } else if this.ocr_panel_open {
-                    this.close_ocr_panel();
-                    cx.notify();
                 } else if this.cur().edit.is_some() {
                     if this.cur().edit.as_ref().map(|e| e.crop_mode) == Some(true) {
                         this.edit_cancel_crop(cx);
@@ -10474,304 +10711,6 @@ impl Render for Velo {
             )
             .child(titlebar);
         root = root.child(body).child(bottombar);
-
-        // ---------- OCR 识别结果面板 ----------
-        if self.ocr_panel_open && !self.settings_open {
-            let ocr_state = self.ocr_ui.clone();
-            let panel_max_h = (f32::from(vp.height) - crate::TITLEBAR_H - 16.0).max(220.0);
-            let panel_h = match &ocr_state {
-                OcrUi::Done { .. } => panel_max_h.min(640.0).max(300.0),
-                _ => panel_max_h.min(230.0),
-            };
-            let mut ocr_card = div()
-                .id("ocr-panel")
-                .occlude()
-                .absolute()
-                .top(px(crate::TITLEBAR_H + 4.))
-                .right(px(10.))
-                .w(px(372.))
-                .h(px(panel_h))
-                .flex()
-                .flex_col()
-                .rounded(px(10.))
-                .bg(pal.pane)
-                .border_1()
-                .border_color(pal.border)
-                .overflow_hidden()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .h(px(32.))
-                        .pl(px(12.))
-                        .pr(px(4.))
-                        .border_b_1()
-                        .border_color(pal.hairline)
-                        .text_size(px(11.5))
-                        .text_color(pal.ink)
-                        .child(div().flex_1().child("OCR 文字识别"))
-                        .child(
-                            c::icon_btn(pal, "ocr-close", "✕")
-                                .tip("关闭 OCR 面板（Esc）", dark)
-                                .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
-                                    this.close_ocr_panel();
-                                    cx.notify();
-                                })),
-                        ),
-                );
-            let mut body = div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h(px(0.))
-                .gap(px(8.))
-                .p(px(12.));
-            match ocr_state {
-                OcrUi::Idle => {
-                    body = body.child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(pal.ink_faint)
-                            .child("点击右上角 OCR 按钮或按 Ctrl+Shift+O 识别当前内容"),
-                    );
-                }
-                OcrUi::Running { label } => {
-                    body = body
-                        .child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(pal.accent)
-                                .child(format!("正在识别 {label}…")),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.))
-                                .text_color(pal.ink_faint)
-                                .child("首次加载模型需要稍候，识别完成后会自动显示文本"),
-                        );
-                }
-                OcrUi::Failed { label, msg } => {
-                    body = body
-                        .child(
-                            div()
-                                .text_size(px(10.))
-                                .text_color(pal.ink_faint)
-                                .child(label),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(pal.danger)
-                                .child(msg),
-                        )
-                        .child(
-                            c::text_btn(pal, "ocr-retry-run", "重新识别", true)
-                                .tip("重新执行 OCR 识别", dark)
-                                .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
-                                    this.start_ocr_current(cx);
-                                })),
-                        );
-                }
-                OcrUi::Done {
-                    label,
-                    text,
-                    line_count,
-                    elapsed_ms,
-                    model,
-                    translation,
-                    translated_target,
-                    ..
-                } => {
-                    let has_text = !text.trim().is_empty();
-                    let shown_translated =
-                        self.ocr_show_translation && translation.is_some();
-                    let display_text = if shown_translated {
-                        translation
-                            .as_ref()
-                            .map(|v| v.join("\n"))
-                            .unwrap_or_else(|| text.clone())
-                    } else {
-                        text.clone()
-                    };
-                    let summary = if let Some(tcode) = translated_target.as_deref() {
-                        format!(
-                            "识别到 {line_count} 行 · {elapsed_ms} ms · {model} · 已译为{}",
-                            crate::translate::lang_label(tcode)
-                        )
-                    } else {
-                        format!("识别到 {line_count} 行 · {elapsed_ms} ms · {model}")
-                    };
-                    body = body
-                        .child(
-                            div()
-                                .text_size(px(10.))
-                                .text_color(pal.ink_faint)
-                                .child(label),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(9.5))
-                                .text_color(pal.accent)
-                                .child(summary),
-                        );
-                    if !has_text {
-                        body = body.child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(pal.ink_faint)
-                                .child("未识别到文字，可尝试放大页面或切换更精确的模型"),
-                        );
-                    } else {
-                        body = body.child(
-                            div()
-                                .id("ocr-result-scroll")
-                                .w_full()
-                                .flex_1()
-                                .min_h(px(0.))
-                                .overflow_y_scroll()
-                                .rounded(px(7.))
-                                .bg(pal.pane_alt)
-                                .p(px(9.))
-                                .child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .text_color(pal.ink)
-                                        .child(display_text.clone()),
-                                ),
-                        );
-                        let lang_row = div()
-                            .flex()
-                            .items_center()
-                            .gap(px(3.))
-                            .child(
-                                div()
-                                    .text_size(px(9.5))
-                                    .text_color(pal.ink_faint)
-                                    .child("翻译为"),
-                            )
-                            .child(
-                                c::text_btn(
-                                    pal,
-                                    "ocr-lang-zh",
-                                    "中文",
-                                    self.ocr_target == "zh-CN",
-                                )
-                                .tip("翻译为中文", dark)
-                                .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
-                                    this.set_ocr_target("zh-CN", cx);
-                                })),
-                            )
-                            .child(
-                                c::text_btn(pal, "ocr-lang-en", "English", self.ocr_target == "en")
-                                    .tip("翻译为英文", dark)
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
-                                        this.set_ocr_target("en", cx);
-                                    })),
-                            )
-                            .child(
-                                c::text_btn(pal, "ocr-lang-ja", "日本語", self.ocr_target == "ja")
-                                    .tip("翻译为日文", dark)
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
-                                        this.set_ocr_target("ja", cx);
-                                    })),
-                            )
-                            .child(
-                                c::text_btn(pal, "ocr-lang-ko", "한국어", self.ocr_target == "ko")
-                                    .tip("翻译为韩文", dark)
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
-                                        this.set_ocr_target("ko", cx);
-                                    })),
-                            );
-                        body = body.child(lang_row);
-                        let trans_label = if self.ocr_translating {
-                            "翻译中…"
-                        } else if translation.is_some() {
-                            "重新翻译"
-                        } else {
-                            "翻译"
-                        };
-                        let mut actions = div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                c::text_btn(
-                                    pal,
-                                    "ocr-translate-run",
-                                    trans_label,
-                                    translation.is_none() && !self.ocr_translating,
-                                )
-                                .tip("把识别结果翻译为所选语言，并自动覆盖回原文字位置", dark)
-                                .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
-                                    this.start_ocr_translate(cx);
-                                })),
-                            );
-                        if translation.is_some() {
-                            let mode_label = if self.ocr_show_translation {
-                                "查看原文"
-                            } else {
-                                "查看译文"
-                            };
-                            actions = actions.child(
-                                c::text_btn(pal, "ocr-toggle-text", mode_label, false)
-                                    .tip("在识别原文与译文之间切换", dark)
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
-                                        this.toggle_ocr_text_mode(cx);
-                                    })),
-                            );
-                        }
-                        actions = actions.child(
-                            c::text_btn(
-                                pal,
-                                "ocr-overlay-toggle",
-                                "覆盖原文",
-                                self.ocr_overlay_on,
-                            )
-                            .tip("用识别文字（或译文）覆盖原文字位置，再点一次恢复原图", dark)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
-                                this.toggle_ocr_overlay(cx);
-                            })),
-                        );
-                        body = body.child(actions);
-                    }
-                    let copy_text = display_text.clone();
-                    let copy_label = if shown_translated { "复制译文" } else { "复制全部" };
-                    body = body.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                c::text_btn(pal, "ocr-copy-all", copy_label, true)
-                                    .tip("把当前显示的文本复制到剪贴板", dark)
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            copy_text.clone(),
-                                        ));
-                                        this.show_toast("已复制文本".to_string(), cx);
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                c::text_btn(pal, "ocr-run-again", "重新识别", false)
-                                    .tip("重新识别当前页面", dark)
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
-                                        this.start_ocr_current(cx);
-                                    })),
-                            ),
-                    );
-                }
-            }
-            ocr_card = ocr_card.child(body);
-            root = root.child(
-                div()
-                    .absolute()
-                    .top(px(0.))
-                    .left(px(0.))
-                    .size_full()
-                    .child(ocr_card),
-            );
-        }
 
         // ---------- 设置中心 ----------
         if self.settings_open {

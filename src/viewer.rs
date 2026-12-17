@@ -388,6 +388,7 @@ impl VectorSource {
     }
 }
 
+#[derive(Clone)]
 pub struct Loaded {
     pub image: Arc<Image>,
     pub width: u32,
