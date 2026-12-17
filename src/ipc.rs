@@ -56,6 +56,13 @@ extern "system" {
     fn WaitNamedPipeW(name: *const u16, timeout: u32) -> i32;
 }
 
+#[link(name = "user32")]
+extern "system" {
+    /// 第二个实例由资源管理器启动时拥有前台权限，转交一份给正在运行的窗口，
+    /// 这样接收文件后可以把最小化/被遮挡的旧窗口正常拉回前台。
+    fn AllowSetForegroundWindow(process_id: u32) -> i32;
+}
+
 fn pipe_name_wide() -> Vec<u16> {
     let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".to_string());
     let safe: String = user
@@ -127,6 +134,10 @@ pub fn send_paths(paths: &[PathBuf]) -> bool {
         .filter_map(|p| p.to_str().map(|s| s.replace(['\r', '\n'], " ")))
         .collect::<Vec<_>>()
         .join("\n");
+    unsafe {
+        // ASFW_ANY：允许已有 Velo 实例在收到路径后把窗口恢复到前台
+        AllowSetForegroundWindow(u32::MAX);
+    }
     let ok = write_all(h, payload.as_bytes());
     unsafe { CloseHandle(h) };
     ok

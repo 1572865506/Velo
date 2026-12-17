@@ -9,12 +9,14 @@ mod components;
 mod icc;
 mod ipc;
 mod meta;
+mod ocr;
 mod pdf;
 mod print;
 mod settings;
 mod theme;
 mod tiff;
 mod tiled;
+mod translate;
 mod update;
 mod viewer;
 
@@ -42,6 +44,7 @@ actions!(
         PrevPage,
         NextPage,
         PrintCurrent,
+        OcrCurrent,
         Quit
     ]
 );
@@ -164,6 +167,38 @@ pub(crate) fn toggle_maximize(window: &Window) {
     window.zoom_window();
 }
 
+/// 把窗口从最小化 / 后台恢复并带到前台（供单实例转发文件时使用）
+pub(crate) fn restore_and_focus_window(hwnd: usize) {
+    #[cfg(windows)]
+    {
+        let hwnd = hwnd as *mut core::ffi::c_void;
+        if hwnd.is_null() {
+            return;
+        }
+        unsafe {
+            if w32::IsIconic(hwnd) != 0 {
+                w32::ShowWindowAsync(hwnd, w32::SW_RESTORE);
+            } else {
+                w32::ShowWindowAsync(hwnd, w32::SW_SHOW);
+            }
+            w32::SetForegroundWindow(hwnd);
+            w32::BringWindowToTop(hwnd);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = hwnd;
+}
+
+#[cfg(windows)]
+pub(crate) fn window_native_handle(window: &Window) -> Option<usize> {
+    native_hwnd(window).map(|h| h as usize)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn window_native_handle(_window: &Window) -> Option<usize> {
+    None
+}
+
 /// 最大化窗口（启动时恢复上次最大化状态用）
 pub(crate) fn maximize_window(window: &Window) {
     #[cfg(windows)]
@@ -268,7 +303,10 @@ mod w32 {
     #[link(name = "user32")]
     unsafe extern "system" {
         pub fn IsZoomed(hwnd: *mut c_void) -> i32;
+        pub fn IsIconic(hwnd: *mut c_void) -> i32;
         pub fn ShowWindowAsync(hwnd: *mut c_void, cmd: i32) -> i32;
+        pub fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+        pub fn BringWindowToTop(hwnd: *mut c_void) -> i32;
         pub fn ReleaseCapture() -> i32;
         pub fn PostMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> i32;
         pub fn GetCursorPos(pt: *mut POINT) -> i32;
@@ -298,6 +336,7 @@ mod w32 {
         pub fn GetModuleHandleW(name: *const u16) -> *mut c_void;
     }
     pub const SW_MAXIMIZE: i32 = 3;
+    pub const SW_SHOW: i32 = 5;
     pub const SW_RESTORE: i32 = 9;
     pub const WM_NCLBUTTONDOWN: u32 = 0x00A1;
     pub const HTCAPTION: usize = 2;
@@ -370,6 +409,7 @@ fn main() {
             gpui::KeyBinding::new("pageup", PrevPage, None),
             gpui::KeyBinding::new("pagedown", NextPage, None),
             gpui::KeyBinding::new("ctrl-p", PrintCurrent, None),
+            gpui::KeyBinding::new("ctrl-shift-o", OcrCurrent, None),
         ]);
 
         // 按显示器实际尺寸算窗口（避免高 DPI 下窗口溢出屏幕）
@@ -378,6 +418,7 @@ fn main() {
         let paths_for_open = initial_paths.clone();
         let opened = cx.open_window(opts, move |window, cx| {
             set_window_icon(window);
+            let ipc_hwnd = window_native_handle(window);
             if restore_maximized {
                 maximize_window(window);
             }
@@ -388,7 +429,7 @@ fn main() {
                     this.open_paths(paths_for_open.clone(), cx);
                 }
                 if let Some(rx) = rx {
-                    this.attach_ipc(rx, cx);
+                    this.attach_ipc(rx, ipc_hwnd, cx);
                 }
             });
             view

@@ -217,6 +217,13 @@ const DOWNLOAD_TIMEOUTS: Timeouts = Timeouts {
     receive: 20000,
 };
 
+const TRANSLATE_TIMEOUTS: Timeouts = Timeouts {
+    resolve: 5000,
+    connect: 8000,
+    send: 8000,
+    receive: 15000,
+};
+
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -468,6 +475,27 @@ fn http_get_text(url: &str) -> Result<String, String> {
     String::from_utf8(out).map_err(|_| "更新信息不是有效的 UTF-8 文本".to_string())
 }
 
+/// 通用 HTTPS GET 文本请求（供翻译等轻量接口使用，限制响应体大小）
+pub fn http_get_text_limited(url: &str, max_bytes: usize) -> Result<String, String> {
+    let resp = http_get(url, &TRANSLATE_TIMEOUTS)
+        .map_err(|e| e.replace("更新服务器", "翻译服务").replace("更新请求", "翻译请求").replace("更新数据", "翻译数据"))?;
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        match read_chunk(resp.req.0, &mut buf) {
+            Ok(Some(n)) => {
+                if out.len() + n > max_bytes {
+                    return Err("翻译服务返回内容过大".to_string());
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            Ok(None) => break,
+            Err(e) => return Err(e.replace("更新数据", "翻译数据")),
+        }
+    }
+    String::from_utf8(out).map_err(|_| "翻译服务返回的内容不是有效文本".to_string())
+}
+
 // ---------- 对外接口 ----------
 
 /// 请求 GitHub Release 上的 `update.json`，判断是否有比当前更高的版本。
@@ -535,10 +563,21 @@ fn download_to_file(
     let got = hex_encode(&hasher.finalize());
     if !got.eq_ignore_ascii_case(expected_sha) {
         return Err(DownloadError::Failed(
-            "安装包校验失败（SHA-256 不匹配）".to_string(),
+            "文件校验失败（SHA-256 不匹配）".to_string(),
         ));
     }
     Ok(())
+}
+
+/// 通用的 HTTPS 下载 + SHA-256 校验入口（供 OCR 模型插件等复用）
+pub fn download_url_to_file(
+    url: &str,
+    part: &Path,
+    expected_sha: &str,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<(), DownloadError> {
+    download_to_file(url, part, expected_sha, cancel, &mut on_progress)
 }
 
 /// 下载安装包到 `%LOCALAPPDATA%\Velo\updates`，完成 SHA-256 校验后返回本地路径。

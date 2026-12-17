@@ -356,6 +356,7 @@ fn raw_render_region_doc(
     y0: u32,
     out_w: u32,
     out_h: u32,
+    fallback_points: (f32, f32),
     print_quality: bool,
 ) -> Result<Vec<u8>, String> {
     render_region_on_doc(
@@ -368,6 +369,7 @@ fn raw_render_region_doc(
         y0,
         out_w,
         out_h,
+        fallback_points,
         print_quality,
     )
 }
@@ -383,6 +385,7 @@ fn render_region_on_doc(
     y0: u32,
     out_w: u32,
     out_h: u32,
+    fallback_points: (f32, f32),
     print_quality: bool,
 ) -> Result<Vec<u8>, String> {
     let page_px_w = page_px_w.max(1);
@@ -409,6 +412,19 @@ fn render_region_on_doc(
         let mut ok = (raw.get_crop_box)(page, &mut l, &mut b, &mut r, &mut t) != 0;
         if !ok {
             ok = (raw.get_media_box)(page, &mut l, &mut b, &mut r, &mut t) != 0;
+        }
+        // PDFium 的页面盒接口只读取页面对象自身的 /MediaBox、/CropBox；
+        // 若继承自 pages 树（如 Sphinx 生成的 PDF），接口会返回 0。此时退回到
+        // 已由 FPDF_GetPageSizeByIndex 取到的页面 pt 尺寸，保证局部裁剪仍可渲染。
+        if (!ok || (r - l).abs() < 0.01 || (t - b).abs() < 0.01)
+            && fallback_points.0 > 0.01
+            && fallback_points.1 > 0.01
+        {
+            l = 0.0;
+            b = 0.0;
+            r = fallback_points.0;
+            t = fallback_points.1;
+            ok = true;
         }
         if !ok || (r - l).abs() < 0.01 || (t - b).abs() < 0.01 {
             (raw.close_page)(page);
@@ -572,6 +588,37 @@ pub struct TextChar {
 }
 
 /// 顺时针旋转 BGRA 像素 90/180/270 度（纯拷贝，无插值，不会降低清晰度）
+/// 2×2 盒式降采样（BGRA）：用于 PDF 页面的 2 倍超采样抗锯齿。
+/// PDFium 单次光栅化对小字号细笔画（尤其楷体等 CJK 字体）只做基础 AA，
+/// 笔画边缘容易断续、发虚；先按 2 倍分辨率渲染再求平均，可以得到更连续平滑的笔画。
+fn downsample_2x_bgra(bgra: Vec<u8>, w: u32, h: u32) -> (Vec<u8>, u32, u32) {
+    let (wu, hu) = (w as usize, h as usize);
+    if wu < 2 || hu < 2 || bgra.len() < wu * hu * 4 {
+        return (bgra, w, h);
+    }
+    let ow = wu / 2;
+    let oh = hu / 2;
+    let mut out = vec![0u8; ow * oh * 4];
+    for y in 0..oh {
+        let r0 = (2 * y) * wu * 4;
+        let r1 = (2 * y + 1) * wu * 4;
+        let drow = y * ow * 4;
+        for x in 0..ow {
+            let p00 = r0 + 2 * x * 4;
+            let p10 = r1 + 2 * x * 4;
+            let dst = drow + x * 4;
+            for c in 0..4 {
+                let sum = bgra[p00 + c] as u32
+                    + bgra[p00 + 4 + c] as u32
+                    + bgra[p10 + c] as u32
+                    + bgra[p10 + 4 + c] as u32;
+                out[dst + c] = ((sum + 2) >> 2) as u8;
+            }
+        }
+    }
+    (out, ow as u32, oh as u32)
+}
+
 pub fn rotate_bgra(bgra: Vec<u8>, w: u32, h: u32, rot: u16) -> (Vec<u8>, u32, u32) {
     let rot = ((rot % 360) / 90) as u8;
     if rot == 0 || w == 0 || h == 0 {
@@ -800,8 +847,19 @@ impl PdfDocState {
             .map_err(|e| format!("读取第 {} 页失败：{e}", index + 1))?;
         let (pw, ph) = self.page_sizes.get(index).copied().unwrap_or((595.0, 842.0));
         let target_height = ((target_width as f32) * ph / pw).round().max(1.0) as i32;
+        // 屏幕显示用的整页光栅化：在像素预算允许时先按 2 倍分辨率渲染，再盒式降采样，
+        // 让细笔画 CJK 字体（如楷体）在小字号下也保持平滑、不出现断笔或锯齿。
+        let ss: i32 = if target_width * 2 <= 6000
+            && (i64::from(target_width) * 2) * (i64::from(target_height) * 2) <= 36_000_000
+        {
+            2
+        } else {
+            1
+        };
+        let render_w = target_width * ss;
+        let render_h = target_height * ss;
         let config = PdfRenderConfig::new()
-            .set_target_size(target_width, target_height)
+            .set_target_size(render_w, render_h)
             .set_clear_color(PdfColor::WHITE)
             .use_print_quality(print_quality)
             .render_annotations(true)
@@ -810,11 +868,11 @@ impl PdfDocState {
         let bitmap = page
             .render_with_config(&config)
             .map_err(|e| format!("渲染第 {} 页失败：{e}", index + 1))?;
-        let w = bitmap.width() as u32;
-        let h = bitmap.height() as u32;
+        let mut w = bitmap.width() as u32;
+        let mut h = bitmap.height() as u32;
         let raw = bitmap.as_raw_bytes();
         let row_bytes = w as usize * 4;
-        let bgra = if raw.len() == row_bytes * h as usize {
+        let mut bgra = if raw.len() == row_bytes * h as usize {
             raw
         } else {
             let stride = (raw.len() / h.max(1) as usize).max(row_bytes);
@@ -829,6 +887,12 @@ impl PdfDocState {
             }
             out
         };
+        if ss == 2 {
+            let (out, ow, oh) = downsample_2x_bgra(bgra, w, h);
+            bgra = out;
+            w = ow;
+            h = oh;
+        }
         Ok(PixelPage {
             bgra,
             width: w,
@@ -927,6 +991,7 @@ impl PdfDocState {
                 y0,
                 w,
                 h,
+                self.page_sizes.get(index).copied().unwrap_or((595.0, 842.0)),
                 print_quality,
             )?
         } else {
@@ -948,6 +1013,7 @@ impl PdfDocState {
                 y0,
                 w,
                 h,
+                self.page_sizes.get(index).copied().unwrap_or((595.0, 842.0)),
                 print_quality,
             )?
         };
@@ -1083,22 +1149,21 @@ impl PdfDocState {
         print_quality: bool,
     ) -> Result<PixelPage, String> {
         let rot = ((rot % 360) / 90 * 90) as u16;
-        if rot == 0 {
-            return self.render_region_pixels(
-                index,
-                page_px_w,
-                page_px_h,
-                x0,
-                y0,
-                w,
-                h,
-                print_quality,
-            );
-        }
-        let (uw, uh, ox, oy, ow, oh) = rotate_region_to_source(page_px_w, page_px_h, x0, y0, w, h, rot);
+        // 超高倍局部渲染同样做 2 倍超采样再降采样：只渲染视口大小，
+        // 额外显存/耗时可控，同时保证放大后笔画边缘平滑、不出现锯齿。
+        let ss = 2u32;
+        let (uw, uh, ox, oy, ow, oh) = rotate_region_to_source(
+            page_px_w.saturating_mul(ss),
+            page_px_h.saturating_mul(ss),
+            x0.saturating_mul(ss),
+            y0.saturating_mul(ss),
+            w.saturating_mul(ss),
+            h.saturating_mul(ss),
+            rot,
+        );
         let base = self.render_region_pixels(index, uw, uh, ox, oy, ow, oh, print_quality)?;
         let (bgra, rw, rh) = rotate_bgra(base.bgra, base.width, base.height, rot);
-        let _ = (rw, rh);
+        let (bgra, rw, rh) = downsample_2x_bgra(bgra, rw, rh);
         Ok(PixelPage {
             bgra,
             width: rw,
