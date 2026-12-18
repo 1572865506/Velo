@@ -456,9 +456,6 @@ enum CtxAction {
     OcrToggleTranslation,
     OcrToggleOverlay,
     OcrCopyText,
-    ConvertDocx,
-    ConvertXlsx,
-    ConvertPptx,
 }
 
 /// 右键菜单条目：普通动作、分隔线或带二级菜单的条目
@@ -1292,9 +1289,6 @@ pub struct Velo {
     drag_side: Option<SplitSide>,
     pan_start_other: Point<Pixels>,
     drag_scroll_start_other: f32,
-    /// PDF 格式转换面板与后台转换任务状态
-    convert_panel_open: bool,
-    converting: Option<String>,
 }
 
 impl Velo {
@@ -1406,8 +1400,6 @@ impl Velo {
             drag_side: None,
             pan_start_other: point(px(0.), px(0.)),
             drag_scroll_start_other: 0.0,
-            convert_panel_open: false,
-            converting: None,
         };
         if let Some(p) = path {
             view.load_into(0, p, cx);
@@ -3422,99 +3414,15 @@ fn file_starts_with_pdf(path: &Path) -> bool {
         .detach();
     }
 
-    /// 把当前 PDF 转换为可编辑的 Word / Excel / PowerPoint（后台线程执行，完成后提示）
-    fn convert_current_pdf(&mut self, target: crate::convert::Target, cx: &mut Context<Self>) {
-        if self.converting.is_some() {
-            self.show_toast("正在转换中，请稍候…".into(), cx);
-            return;
-        }
-        self.convert_panel_open = false;
-        let slot = self.active.min(self.tabs.len() - 1);
-        let Some(path) = self.tabs.get(slot).and_then(|t| t.path.clone()) else {
-            return;
-        };
-        if self.tabs.get(slot).and_then(|t| t.pdf.as_ref()).is_none() {
-            self.show_toast("格式转换目前仅支持 PDF 文件".into(), cx);
-            return;
-        }
-        let dir = path
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| PathBuf::from("."));
-        let suggested = crate::convert::suggested_name(&path, target);
-        let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
-        self.converting = Some("选择输出位置…".into());
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            match rx.await {
-                Ok(Ok(Some(mut dest))) => {
-                    // 确保扩展名与目标格式一致
-                    let want_ext = target.ext();
-                    let same = dest
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .map(|e| e.eq_ignore_ascii_case(want_ext))
-                        .unwrap_or(false);
-                    if !same {
-                        dest.set_extension(want_ext);
-                    }
-                    let src = path.clone();
-                    let dest_for_worker = dest.clone();
-                    let _ = this.update(cx, |this, cx| {
-                        this.converting = Some(format!("正在转换为 {}…", target.short_label()));
-                        cx.notify();
-                    });
-                    let res = cx
-                        .background_executor()
-                        .spawn(async move {
-                            crate::convert::convert_pdf(&src, &dest_for_worker, target)
-                        })
-                        .await;
-                    let name = dest
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_default();
-                    let _ = this.update(cx, |this, cx| {
-                        this.converting = None;
-                        match res {
-                            Ok(stats) => this.show_toast_for(
-                                format!(
-                                    "已转换：{}（{} 页 · {} 个表格 · {} 张图片）",
-                                    name, stats.pages, stats.tables, stats.images
-                                ),
-                                5,
-                                cx,
-                            ),
-                            Err(e) => this.show_toast_for(format!("转换失败：{e}"), 5, cx),
-                        }
-                        cx.notify();
-                    });
-                }
-                _ => {
-                    let _ = this.update(cx, |this, cx| {
-                        this.converting = None;
-                        cx.notify();
-                    });
-                }
-            }
-        })
-        .detach();
-    }
-
     /// 顶部浮动提示，几秒后自动消失
     fn show_toast(&mut self, msg: String, cx: &mut Context<Self>) {
-        self.show_toast_for(msg, 3, cx);
-    }
-
-    /// 顶部浮动提示（可指定停留秒数）
-    fn show_toast_for(&mut self, msg: String, secs: u64, cx: &mut Context<Self>) {
         self.toast = Some(msg);
         self.toast_gen = self.toast_gen.wrapping_add(1);
         let gen = self.toast_gen;
         cx.notify();
         let timer = cx
             .background_executor()
-            .timer(std::time::Duration::from_secs(secs));
+            .timer(std::time::Duration::from_secs(3));
         cx.spawn(async move |this, cx| {
             timer.await;
             let _ = this.update(cx, |this, cx| {
@@ -5738,14 +5646,6 @@ fn file_starts_with_pdf(path: &Path) -> bool {
             if !translate_menu.is_empty() {
                 items.push(CtxEntry::Submenu("翻译".into(), translate_menu));
             }
-            items.push(CtxEntry::Submenu(
-                "转换为".into(),
-                vec![
-                    act("Word 文档 (.docx)", CtxAction::ConvertDocx),
-                    act("Excel 工作簿 (.xlsx)", CtxAction::ConvertXlsx),
-                    act("PowerPoint 演示文稿 (.pptx)", CtxAction::ConvertPptx),
-                ],
-            ));
             items.push(sep());
             items.push(act("适应窗口", CtxAction::Fit));
             items.push(act("实际大小 1:1", CtxAction::ActualSize));
@@ -5848,9 +5748,6 @@ fn file_starts_with_pdf(path: &Path) -> bool {
             CtxAction::OcrToggleTranslation => self.toggle_ocr_text_mode(cx),
             CtxAction::OcrToggleOverlay => self.toggle_ocr_overlay(cx),
             CtxAction::OcrCopyText => self.copy_ocr_text(cx),
-            CtxAction::ConvertDocx => self.convert_current_pdf(crate::convert::Target::Docx, cx),
-            CtxAction::ConvertXlsx => self.convert_current_pdf(crate::convert::Target::Xlsx, cx),
-            CtxAction::ConvertPptx => self.convert_current_pdf(crate::convert::Target::Pptx, cx),
         }
         cx.notify();
     }
@@ -8544,24 +8441,6 @@ impl Render for Velo {
                     this.start_ocr_current(cx);
                 })),
             );
-            if pdf_active {
-                let conv_label = if self.converting.is_some() { "转换中…" } else { "转换" };
-                let conv_on = self.converting.is_some() || self.convert_panel_open;
-                titlebar = titlebar.child(
-                    c::text_btn(pal, "tb-convert", conv_label, conv_on)
-                        .tip("将当前 PDF 转换为可编辑的 Word / Excel / PowerPoint", dark)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
-                            this.search_focused = false;
-                            if this.converting.is_some() {
-                                this.show_toast("正在转换中，请稍候…".into(), cx);
-                                return;
-                            }
-                            this.settings_open = false;
-                            this.convert_panel_open = !this.convert_panel_open;
-                            cx.notify();
-                        })),
-                );
-            }
         }
         let update_badge = self.update_state.has_badge();
         let settings_tip = match self.update_state.version() {
@@ -8580,7 +8459,6 @@ impl Render for Velo {
                             .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
                                 this.search_focused = false;
                                 this.settings_open = !this.settings_open;
-                                this.convert_panel_open = false;
                                 cx.notify();
                             })),
                     )
@@ -11291,9 +11169,6 @@ impl Render for Velo {
                 } else if this.settings_open {
                     this.settings_open = false;
                     cx.notify();
-                } else if this.convert_panel_open {
-                    this.convert_panel_open = false;
-                    cx.notify();
                 } else if this.cur().edit.is_some() {
                     if this.cur().edit.as_ref().map(|e| e.crop_mode) == Some(true) {
                         this.edit_cancel_crop(cx);
@@ -12158,161 +12033,6 @@ impl Render for Velo {
                     .child("其他：F 适应 · 1 实际 · I 信息 · T 明暗 · Ctrl+, 设置 · Ctrl+P 打印 · Ctrl+Shift+O OCR"),
             );
 
-            root = root.child(
-                div()
-                    .absolute()
-                    .top(px(0.))
-                    .left(px(0.))
-                    .size_full()
-                    .child(card),
-            );
-        }
-
-        // ---------- PDF 格式转换面板 ----------
-        if self.convert_panel_open && self.cur().pdf.is_some() && self.converting.is_none() {
-            let mut card = div()
-                .id("convert-card")
-                .occlude()
-                .absolute()
-                .top(px(crate::TITLEBAR_H + 4.))
-                .right(px(10.))
-                .w(px(316.))
-                .flex()
-                .flex_col()
-                .rounded(px(10.))
-                .bg(pal.pane)
-                .border_1()
-                .border_color(pal.border)
-                .overflow_hidden()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .h(px(34.))
-                        .pl(px(12.))
-                        .pr(px(4.))
-                        .border_b_1()
-                        .border_color(pal.hairline)
-                        .child(
-                            div()
-                                .flex_1()
-                                .flex()
-                                .flex_col()
-                                .gap(px(1.))
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(pal.ink)
-                                        .child("PDF 格式转换"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(9.))
-                                        .text_color(pal.ink_faint)
-                                        .child("导出为可编辑的 Office 文档"),
-                                ),
-                        )
-                        .child(
-                            c::icon_btn(pal, "conv-close", "✕")
-                                .tip("关闭（Esc）", dark)
-                                .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
-                                    this.convert_panel_open = false;
-                                    cx.notify();
-                                })),
-                        ),
-                )
-                .child(
-                    div()
-                        .px(px(10.))
-                        .py(px(9.))
-                        .text_size(px(10.))
-                        .text_color(pal.ink_muted)
-                        .child("高保真导出：正文保持可编辑文字，表格保持原生表格，图片独立嵌入，不会把整页渲染成图片。"),
-                );
-            let formats: [(&str, &str, &str, crate::convert::Target); 3] = [
-                (
-                    "Word 文档",
-                    ".docx",
-                    "段落 · 原生表格 · 独立图片，适合继续排版编辑",
-                    crate::convert::Target::Docx,
-                ),
-                (
-                    "Excel 工作簿",
-                    ".xlsx",
-                    "每页一个工作表，表格写入真实单元格并保留合并区域",
-                    crate::convert::Target::Xlsx,
-                ),
-                (
-                    "PowerPoint 演示文稿",
-                    ".pptx",
-                    "每页一张幻灯片，文本 / 表格 / 图片 / 形状均为原生对象",
-                    crate::convert::Target::Pptx,
-                ),
-            ];
-            for (title, ext, desc, target) in formats {
-                let row = div()
-                    .id(("conv-row", target as usize))
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .mx(px(10.))
-                    .mb(px(7.))
-                    .px(px(10.))
-                    .py(px(8.))
-                    .rounded(px(8.))
-                    .bg(pal.pane_alt)
-                    .cursor_pointer()
-                    .hover(|s| s.bg(pal.hover))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
-                        this.convert_current_pdf(target, cx);
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .flex_1()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .text_color(pal.ink)
-                                            .child(title),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(9.5))
-                                            .text_color(pal.accent)
-                                            .child(ext),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(9.5))
-                                    .text_color(pal.ink_faint)
-                                    .child(desc),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(pal.accent)
-                            .child("导出 →"),
-                    );
-                card = card.child(row);
-            }
-            card = card.child(
-                div()
-                    .px(px(12.))
-                    .pb(px(9.))
-                    .text_size(px(9.))
-                    .text_color(pal.ink_faint)
-                    .child("大文档在后台转换，可能需要十几秒；也可在页面右键菜单「转换为」中选择。"),
-            );
             root = root.child(
                 div()
                     .absolute()

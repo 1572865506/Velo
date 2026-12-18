@@ -6,7 +6,6 @@
 
 mod app;
 mod components;
-mod convert;
 mod icc;
 mod ipc;
 mod meta;
@@ -369,32 +368,6 @@ fn main() {
                     Err(_) => 4,
                 },
                 Err(_) => 3,
-            }
-        } else {
-            2
-        };
-        std::process::exit(code);
-    }
-    // 命令行转换：velo.exe --convert <输入.pdf> <输出文件> <docx|xlsx|pptx>
-    if raw_args.get(1).map(|s| s == "--convert").unwrap_or(false) {
-        let code = if raw_args.len() >= 5 {
-            let input = std::path::Path::new(&raw_args[2]);
-            let output = std::path::Path::new(&raw_args[3]);
-            let target = match raw_args[4].to_ascii_lowercase().as_str() {
-                "docx" | "word" => Some(crate::convert::Target::Docx),
-                "xlsx" | "excel" => Some(crate::convert::Target::Xlsx),
-                "pptx" | "ppt" | "powerpoint" => Some(crate::convert::Target::Pptx),
-                _ => None,
-            };
-            match target {
-                Some(t) => match crate::convert::convert_pdf(input, output, t) {
-                    Ok(_) => 0,
-                    Err(e) => {
-                        let _ = std::fs::write(output.with_extension("convert.err"), e);
-                        5
-                    }
-                },
-                None => 2,
             }
         } else {
             2

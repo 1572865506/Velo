@@ -71,14 +71,6 @@ fn ensure_pdfium_dll() -> Result<PathBuf, String> {
     Ok(path)
 }
 
-pub(crate) fn lock_pdfium_shared() -> MutexGuard<'static, ()> {
-    lock_pdfium()
-}
-
-pub(crate) fn pdfium_shared() -> Result<&'static Pdfium, String> {
-    pdfium()
-}
-
 fn pdfium() -> Result<&'static Pdfium, String> {
     let res = PDFIUM.get_or_init(|| {
         let dll = ensure_pdfium_dll()?;
