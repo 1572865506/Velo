@@ -354,9 +354,172 @@ mod w32 {
     pub const SM_CYSMICON: i32 = 50;
 }
 
+/// 极简 JSON 字符串转义（仅供 --ocr 诊断输出使用）
+fn json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 fn main() {
-    // 资源管理器缩略图提供程序调用：velo.exe --thumb <输入文件> <输出.bmp> <最长边像素>
     let raw_args: Vec<String> = std::env::args().collect();
+    // OCR 诊断：velo.exe --ocr <输入文件> [页码] [光栅最长边]，输出 JSON（供调参与覆盖精度核对）
+    if raw_args.get(1).map(|s| s == "--ocr").unwrap_or(false) {
+        let Some(input) = raw_args.get(2).map(std::path::PathBuf::from) else {
+            eprintln!("用法: velo.exe --ocr <文件> [页码] [最大边长]");
+            std::process::exit(2);
+        };
+        let page: usize = raw_args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1);
+        let max_px: u32 = raw_args.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let Some(model) = crate::ocr::active_model() else {
+            eprintln!("未安装 OCR 模型插件");
+            std::process::exit(5);
+        };
+        let ext = input
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let started = std::time::Instant::now();
+        let (w, h, result) = if ext == "pdf" {
+            match crate::pdf::PdfDocState::open(&input) {
+                Ok(state) => {
+                    let target = if max_px > 0 { max_px } else { state.ocr_width_for(page.saturating_sub(1)) };
+                    match state.render_page_pixels(page.saturating_sub(1), target, true) {
+                        Ok(px) => {
+                            let mut rgb = Vec::with_capacity(px.width as usize * px.height as usize * 3);
+                            for p in px.bgra.chunks_exact(4) {
+                                let a = p[3] as u32;
+                                let inv = 255 - a;
+                                rgb.push(((p[2] as u32 * a + 255 * inv) / 255) as u8);
+                                rgb.push(((p[1] as u32 * a + 255 * inv) / 255) as u8);
+                                rgb.push(((p[0] as u32 * a + 255 * inv) / 255) as u8);
+                            }
+                            let res = crate::ocr::recognize_rgb(&rgb, px.width, px.height, &model);
+                            (px.width, px.height, res)
+                        }
+                        Err(e) => (0, 0, Err(e)),
+                    }
+                }
+                Err(e) => (0, 0, Err(e)),
+            }
+        } else {
+            let target = if max_px > 0 { max_px } else { 3000 };
+            match crate::viewer::render_thumbnail_rgba(&input, target) {
+                Ok(img) => {
+                    let (iw, ih) = img.dimensions();
+                    let res = crate::ocr::recognize_rgba(&img, &model);
+                    (iw, ih, res)
+                }
+                Err(e) => (0, 0, Err(e)),
+            }
+        };
+        match result {
+            Ok(res) => {
+                println!(
+                    "{{\"file\":{},\"page\":{},\"width\":{},\"height\":{},\"render_ms\":{},\"ocr_ms\":{},\"lines\":{},\"model\":{}}}",
+                    json_str(&input.to_string_lossy()),
+                    page,
+                    w,
+                    h,
+                    started.elapsed().as_millis().saturating_sub(res.elapsed_ms),
+                    res.elapsed_ms,
+                    res.lines.len(),
+                    json_str(&res.model_name),
+                );
+                for l in &res.lines {
+                    println!(
+                        "  {{\"text\":{},\"score\":{:.3},\"box\":[{:.5},{:.5},{:.5},{:.5}],\"em\":{:.5},\"bg\":[{},{},{}],\"fg\":[{},{},{}]}}",
+                        json_str(&l.text),
+                        l.score,
+                        l.x0,
+                        l.y0,
+                        l.x1,
+                        l.y1,
+                        l.em,
+                        l.bg[0],
+                        l.bg[1],
+                        l.bg[2],
+                        l.fg[0],
+                        l.fg[1],
+                        l.fg[2],
+                    );
+                }
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("OCR 失败: {e}");
+                std::process::exit(6);
+            }
+        }
+    }
+    // 文本层诊断：velo.exe --textlayer <PDF> [页码]，输出每行精确坐标（单位：归一化）
+    if raw_args.get(1).map(|s| s == "--textlayer").unwrap_or(false) {
+        let Some(input) = raw_args.get(2).map(std::path::PathBuf::from) else {
+            eprintln!("用法: velo.exe --textlayer <PDF> [页码]");
+            std::process::exit(2);
+        };
+        let page: usize = raw_args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1);
+        match crate::pdf::PdfDocState::open(&input) {
+            Ok(state) => {
+                let runs = state.text_runs(page.saturating_sub(1));
+                // 同时给出吸附到实际墨迹后的框，方便核对覆盖位置（--textlayer 的 snap 字段）
+                let mut boxes: Vec<[f32; 4]> = runs.iter().map(|r| r.rect).collect();
+                let ems: Vec<f32> = runs.iter().map(|r| r.em).collect();
+                let target = state.ocr_width_for(page.saturating_sub(1));
+                if let Ok(px) = state.render_page_pixels(page.saturating_sub(1), target, true) {
+                    let mut rgb = Vec::with_capacity(px.width as usize * px.height as usize * 3);
+                    for p in px.bgra.chunks_exact(4) {
+                        rgb.push(p[2]);
+                        rgb.push(p[1]);
+                        rgb.push(p[0]);
+                    }
+                    crate::ocr::snap_boxes_to_ink(&rgb, px.width, px.height, &mut boxes, &ems);
+                    crate::ocr::absorb_left_ticks(&rgb, px.width, px.height, &mut boxes, &ems);
+                }
+                println!(
+                    "{{\"file\":{},\"page\":{},\"runs\":{}}}",
+                    json_str(&input.to_string_lossy()),
+                    page,
+                    runs.len()
+                );
+                for (r, b) in runs.iter().zip(boxes.iter()) {
+                    println!(
+                        "  {{\"text\":{},\"rect\":[{:.5},{:.5},{:.5},{:.5}],\"em\":{:.5},\"snap\":[{:.5},{:.5},{:.5},{:.5}]}}",
+                        json_str(&r.text),
+                        r.rect[0],
+                        r.rect[1],
+                        r.rect[2],
+                        r.rect[3],
+                        r.em,
+                        b[0],
+                        b[1],
+                        b[2],
+                        b[3]
+                    );
+                }
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("打开失败: {e}");
+                std::process::exit(6);
+            }
+        }
+    }
+
+    // 资源管理器缩略图提供程序调用：velo.exe --thumb <输入文件> <输出.bmp> <最长边像素>
     if raw_args.get(1).map(|s| s == "--thumb").unwrap_or(false) {
         let code = if raw_args.len() >= 5 {
             let input = std::path::Path::new(&raw_args[2]);
@@ -391,6 +554,10 @@ fn main() {
         .unwrap_or(false);
 
     gpui_platform::application().run(move |cx: &mut App| {
+        // 关闭 ClearType 次像素渲染，统一用灰度抗锯齿：
+        // 覆盖在页面上的 OCR/文本层文字在缩小视图里会出现彩色边纹（蓝/橙竖条），
+        // 灰度抗锯齿在任何缩放下都是干净的黑白过渡。
+        cx.set_text_rendering_mode(gpui::TextRenderingMode::Grayscale);
         cx.bind_keys([
             gpui::KeyBinding::new("ctrl-o", OpenFile, None),
             gpui::KeyBinding::new("left", PrevImage, None),

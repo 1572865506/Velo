@@ -696,8 +696,12 @@ struct OcrOverlayLine {
     y0: f32,
     x1: f32,
     y1: f32,
+    /// 字号（em 高度占整页高度的比例），0 表示未知，按框高估算
+    em: f32,
     ocr: String,
     translated: Option<String>,
+    /// 来自 PDF 文本层（位置与字号精确，不该再按估算压小）
+    exact: bool,
     bg: [u8; 3],
     fg: [u8; 3],
 }
@@ -710,6 +714,52 @@ struct OcrOverlaySnap {
     rot: u16,
     lines: Vec<OcrOverlayLine>,
     show_translated: bool,
+}
+
+/// 原生 PDF 自带文本层时直接用它生成覆盖数据：文字位置与字号都来自 PDF 本身，
+/// 比 OCR 推理精确得多；只有扫描件（无文本层）才需要跑模型。
+fn pdf_text_layer_result(
+    state: &crate::pdf::PdfDocState,
+    page: usize,
+    rgb: &[u8],
+    w: u32,
+    h: u32,
+) -> Option<crate::ocr::OcrResult> {
+    let runs = state.text_runs(page);
+    let total_chars: usize = runs.iter().map(|r| r.text.chars().count()).sum();
+    if runs.len() < 3 || total_chars < 24 {
+        return None;
+    }
+    let mut boxes: Vec<[f32; 4]> = runs.iter().map(|r| r.rect).collect();
+    let ems: Vec<f32> = runs.iter().map(|r| r.em).collect();
+    crate::ocr::snap_boxes_to_ink(rgb, w, h, &mut boxes, &ems);
+    crate::ocr::absorb_left_ticks(rgb, w, h, &mut boxes, &ems);
+    let colors = crate::ocr::sample_colors_for_boxes(rgb, w, h, &boxes);
+    let mut lines = Vec::with_capacity(runs.len());
+    for ((r, b), (bg, fg)) in runs.iter().zip(boxes).zip(colors) {
+        lines.push(crate::ocr::OcrLine {
+            text: r.text.clone(),
+            score: 1.0,
+            x0: b[0],
+            y0: b[1],
+            x1: b[2],
+            y1: b[3],
+            em: r.em,
+            bg,
+            fg,
+        });
+    }
+    let text = lines
+        .iter()
+        .map(|l| l.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(crate::ocr::OcrResult {
+        lines,
+        text,
+        elapsed_ms: 0,
+        model_name: "PDF 文本层".to_string(),
+    })
 }
 
 fn build_ocr_overlay(
@@ -730,8 +780,10 @@ fn build_ocr_overlay(
             y0: l.y0,
             x1: l.x1,
             y1: l.y1,
+            em: l.em,
             ocr: l.text.clone(),
             translated: translation.and_then(|t| t.get(i)).cloned(),
+            exact: l.score >= 0.999,
             bg: l.bg,
             fg: l.fg,
         })
@@ -774,14 +826,17 @@ fn ocr_sel_chars(snap: &OcrOverlaySnap) -> Vec<OcrSelChar> {
     for (li, l) in snap.lines.iter().enumerate() {
         let text = ocr_line_display_text(l, snap.show_translated);
         let chars: Vec<char> = text.chars().collect();
-        let n = chars.len();
-        if n == 0 {
+        if chars.is_empty() {
             continue;
         }
         let w = (l.x1 - l.x0).max(1e-4);
-        for (j, ch) in chars.into_iter().enumerate() {
-            let x0 = l.x0 + w * j as f32 / n as f32;
-            let x1 = l.x0 + w * (j + 1) as f32 / n as f32;
+        let weights: Vec<f32> = chars.iter().map(|c| char_weight(*c)).collect();
+        let total: f32 = weights.iter().sum::<f32>().max(0.05);
+        let mut acc = 0.0f32;
+        for (ch, cw) in chars.into_iter().zip(weights) {
+            let x0 = l.x0 + w * acc / total;
+            acc += cw;
+            let x1 = l.x0 + w * acc / total;
             out.push(OcrSelChar {
                 ch,
                 rect: [x0, l.y0, x1, l.y1],
@@ -826,12 +881,23 @@ fn ocr_char_at_norm(ov: &OcrOverlaySnap, nx: f32, ny: f32, allow_far: bool) -> O
     let li = best_line?;
     let l = &ov.lines[li];
     let text = ocr_line_display_text(l, ov.show_translated);
-    let n = text.chars().count();
-    if n == 0 {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
         return None;
     }
     let rel = ((nx - l.x0) / (l.x1 - l.x0).max(1e-4)).clamp(0.0, 0.9999);
-    let j = ((rel * n as f32).floor() as usize).min(n - 1);
+    // 与 ocr_sel_chars 相同的按字宽权重分配，保证点击位置和选中字符一致
+    let total: f32 = chars.iter().map(|c| char_weight(*c)).sum::<f32>().max(0.05);
+    let target = rel * total;
+    let mut acc = 0.0f32;
+    let mut j = chars.len() - 1;
+    for (i, c) in chars.iter().enumerate() {
+        acc += char_weight(*c);
+        if target < acc {
+            j = i;
+            break;
+        }
+    }
     let offset: usize = ov.lines[..li]
         .iter()
         .map(|l| ocr_line_display_text(l, ov.show_translated).chars().count())
@@ -879,21 +945,27 @@ fn ocr_highlight_children(rects: &[[f32; 4]], page_w: f32, page_h: f32) -> Vec<D
         .collect()
 }
 
+fn char_weight(c: char) -> f32 {
+    if c.is_ascii() {
+        if c == ' ' {
+            0.30
+        } else if matches!(c, '.' | ',' | ':' | ';' | '\'' | '!' | '|') {
+            0.30
+        } else if c.is_ascii_punctuation() {
+            0.40
+        } else if c.is_ascii_digit() {
+            // 数字在多数正文/等宽字体里是半角宽，按 0.56 估会把页码这类行压小一号
+            0.50
+        } else {
+            0.54
+        }
+    } else {
+        1.0
+    }
+}
+
 fn text_weight(s: &str) -> f32 {
-    s.chars()
-        .map(|c| {
-            if c.is_ascii() {
-                if c == ' ' {
-                    0.32
-                } else {
-                    0.56
-                }
-            } else {
-                1.0
-            }
-        })
-        .sum::<f32>()
-        .max(0.5)
+    s.chars().map(char_weight).sum::<f32>().max(0.5)
 }
 
 /// 生成覆盖在页面/图片上的 OCR（或译文）文本层，坐标按页面显示尺寸换算。
@@ -939,35 +1011,76 @@ fn ocr_overlay_children(snap: &OcrOverlaySnap, page_w: f32, page_h: f32) -> Vec<
             .min(orig_norm_w * 2.6)
             .min(1.0 - l.x0);
         let text_w = (avail_norm * page_w).max(w);
-        let font_h = (h * 0.68).clamp(5.0, 96.0);
-        let fit_w = (text_w * 0.96) / text_weight(text);
-        // 原文字号估计：OCR 框有时会把多行文字合成一个较高的框（例如封面底部的两行小字），
-        // 只按框高定字号会把译文放得过大；用原文字数/原框宽反推一个上限更稳。
-        let orig_fit = (w * 0.98) / text_weight(&l.ocr).max(1.0);
-        let font = font_h.min(fit_w).min(orig_fit * 1.15).clamp(5.0, 72.0);
+        // 字号优先用 OCR 端量出来的 em（墨迹高度/PDF 文本层字号反推），拿不到再按框高估
+        let em_px = if l.em > 0.0 { l.em * page_h } else { h / 0.78 };
+        let fit_w = (text_w * 0.985) / (text_weight(text) * 1.03);
+        // 译文字号可能比原文小：用原文字宽反推的上限兜底，避免 OCR 框把多行合成一行时字号过大
+        let orig_fit = (w * 0.995) / (text_weight(&l.ocr).max(1.0) * 1.03);
+        let font = em_px.min(fit_w).min(orig_fit * 1.02).clamp(4.0, 96.0);
+        // PDF 自带文本层时字号是确定的（score 记 1.0），不该被字宽估算压小：
+        // 估算偏保守会让覆盖字比原文小一号，看起来就是「字发虚、糊成一片」。
+        let font = if l.exact {
+            em_px.min(orig_fit * 1.3).clamp(4.0, 96.0)
+        } else {
+            font
+        };
+        // 字号与基线对齐到 0.5px，减少小字号下的次像素模糊
+        let font = (font * 2.0).round() / 2.0;
         let line_h = font * 1.08;
         let text_top = ((h - line_h) * 0.5).max(0.0);
+        let tx = x.round();
+        let ty = (y + text_top).round();
+        // 覆盖块按字号外扩一点：页面上文字的实际落点和文本层坐标会差零点几个百分点
+        // （GPUI 贴图和覆盖层各自取整），字头顶端就会露出几像素残影。
+        // 外扩到「不压到上一行墨迹」为止：先按 0.32em 取，再被相邻行卡住。
+        let em_norm = (l.y1 - l.y0).max(1e-4);
+        let mut prev_bottom: Option<f32> = None;
+        let mut next_top: Option<f32> = None;
+        for (j, o) in snap.lines.iter().enumerate() {
+            if j == idx {
+                continue;
+            }
+            let ox = o.x1.min(l.x1) - o.x0.max(l.x0);
+            if ox <= 0.0 {
+                continue;
+            }
+            if o.y1 <= l.y0 + 0.002 {
+                prev_bottom = Some(prev_bottom.map_or(o.y1, |v: f32| v.max(o.y1)));
+            } else if o.y0 >= l.y1 - 0.002 {
+                next_top = Some(next_top.map_or(o.y0, |v: f32| v.min(o.y0)));
+            }
+        }
+        let gap_up = prev_bottom.map_or(f32::INFINITY, |pb| (l.y0 - pb).max(0.0));
+        let gap_dn = next_top.map_or(f32::INFINITY, |nt| (nt - l.y1).max(0.0));
+        let pad_top_norm = (em_norm * 0.30).min(gap_up * 0.55).max(0.0);
+        let pad_bot_norm = (em_norm * 0.10).min(gap_dn * 0.45).max(0.0);
+        let pad_top = pad_top_norm * page_h;
+        let pad_bot = pad_bot_norm * page_h;
+        // 左右各外扩一点：目录页码前的引线、行尾标点常常紧贴文本框边缘，
+        // 只盖住框内内容会留下半个点的残迹。
+        let pad_x = (em_px * 0.22).max(2.0);
         // 背景与文字分两层输出：相邻文字框的外扩背景可能互相覆盖，必须先铺完所有背景，
         // 再统一把文字画在最上层，避免下一行的背景块压住上一行文字的下沿。
         backgrounds.push(
             div()
                 .absolute()
-                .left(px(x))
-                .top(px(y))
-                .w(px(w))
-                .h(px(h))
+                .left(px(x - pad_x))
+                .top(px(y - pad_top))
+                .w(px(w + pad_x * 2.0))
+                .h(px(h + pad_top + pad_bot))
                 .bg(rgb_from_triplet(l.bg)),
         );
         texts.push(
             div()
                 .absolute()
-                .left(px(x))
-                .top(px(y + text_top))
+                .left(px(tx))
+                .top(px(ty))
                 .w(px(text_w))
                 .h(px(line_h))
                 .whitespace_nowrap()
                 .text_size(px(font))
                 .line_height(px(line_h))
+                .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(rgb_from_triplet(l.fg))
                 .child(text.to_string()),
         );
@@ -3943,25 +4056,36 @@ fn file_starts_with_pdf(path: &Path) -> bool {
         let model_bg = model_id.clone();
         std::thread::spawn(move || {
             let res = match job {
-                OcrJob::Pdf { state, page, rot } => state
-                    .render_page_pixels_rot(page, 1800, rot, true)
-                    .map_err(|e| format!("PDF 页面渲染失败：{e}"))
-                    .and_then(|px| {
-                        let mut rgb = Vec::with_capacity(px.width as usize * px.height as usize * 3);
-                        for p in px.bgra.chunks_exact(4) {
-                            let a = p[3] as u32;
-                            if a == 255 {
-                                rgb.extend_from_slice(&[p[2], p[1], p[0]]);
-                            } else {
-                                let inv = 255 - a;
-                                rgb.push(((p[2] as u32 * a + 255 * inv) / 255) as u8);
-                                rgb.push(((p[1] as u32 * a + 255 * inv) / 255) as u8);
-                                rgb.push(((p[0] as u32 * a + 255 * inv) / 255) as u8);
+                OcrJob::Pdf { state, page, rot } => {
+                    let target_w = state.ocr_width_for(page);
+                    state
+                        .render_page_pixels_rot(page, target_w, rot, true)
+                        .map_err(|e| format!("PDF 页面渲染失败：{e}"))
+                        .and_then(|px| {
+                            let mut rgb = Vec::with_capacity(px.width as usize * px.height as usize * 3);
+                            for p in px.bgra.chunks_exact(4) {
+                                let a = p[3] as u32;
+                                if a == 255 {
+                                    rgb.extend_from_slice(&[p[2], p[1], p[0]]);
+                                } else {
+                                    let inv = 255 - a;
+                                    rgb.push(((p[2] as u32 * a + 255 * inv) / 255) as u8);
+                                    rgb.push(((p[1] as u32 * a + 255 * inv) / 255) as u8);
+                                    rgb.push(((p[0] as u32 * a + 255 * inv) / 255) as u8);
+                                }
                             }
-                        }
-                        crate::ocr::recognize_rgb(&rgb, px.width, px.height, &model_bg)
-                    }),
-                OcrJob::Image { path, rot } => viewer::render_thumbnail_rgba(&path, 2200)
+                            // 原生 PDF 有文本层：直接按文本层坐标覆盖，位置与字号都是精确的
+                            if rot % 360 == 0 {
+                                if let Some(res) =
+                                    pdf_text_layer_result(&state, page, &rgb, px.width, px.height)
+                                {
+                                    return Ok(res);
+                                }
+                            }
+                            crate::ocr::recognize_rgb(&rgb, px.width, px.height, &model_bg)
+                        })
+                }
+                OcrJob::Image { path, rot } => viewer::render_thumbnail_rgba(&path, 3000)
                     .map_err(|e| format!("图片解码失败：{e}"))
                     .map(|img| rotate_rgba_clockwise(img, rot))
                     .and_then(|img| crate::ocr::recognize_rgba(&img, &model_bg)),
@@ -4009,10 +4133,12 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                             this.ocr_sel = None;
                             this.ocr_selecting = false;
                             if line_count > 0 {
-                                this.show_toast(
-                                    format!("识别到 {line_count} 行，已直接覆盖原文"),
-                                    cx,
-                                );
+                                let msg = if res.model_name.contains("文本层") {
+                                    format!("该 PDF 自带文本层，已按原始位置覆盖 {line_count} 行")
+                                } else {
+                                    format!("识别到 {line_count} 行，已直接覆盖原文")
+                                };
+                                this.show_toast(msg, cx);
                             } else {
                                 this.show_toast("未识别到文字".to_string(), cx);
                             }
@@ -6142,6 +6268,9 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                 let sc = fit_scale(pane_w, pane_h, dw0, dh0).max(0.01);
                 let w = (dw0 * sc).max(1.0);
                 let h = (dh0 * sc).max(1.0);
+                // 1px 边框同样会让内容区比盒子小 2px：覆盖层与选框都按内容区尺寸算
+                let cw = (w - 2.0).max(1.0);
+                let ch = (h - 2.0).max(1.0);
                 let left = (pane_w - w) / 2.0;
                 let top = (pane_h - h) / 2.0;
                 let img_opt = tab
@@ -6182,20 +6311,20 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                         pg = pg.child(
                             div()
                                 .absolute()
-                                .left(px(r[0] * w))
-                                .top(px(r[1] * h))
-                                .w(px(((r[2] - r[0]) * w).max(1.0)))
-                                .h(px(((r[3] - r[1]) * h).max(1.0)))
+                                .left(px(r[0] * cw))
+                                .top(px(r[1] * ch))
+                                .w(px(((r[2] - r[0]) * cw).max(1.0)))
+                                .h(px(((r[3] - r[1]) * ch).max(1.0)))
                                 .bg(gpui::rgba(0x3b82f666)),
                         );
                     }
                 }
                 if let Some(ov) = pane_ocr.as_ref() {
                     if ov.page == Some(page) {
-                        for d in ocr_overlay_children(ov, w, h) {
+                        for d in ocr_overlay_children(ov, cw, ch) {
                             pg = pg.child(d);
                         }
-                        for d in ocr_highlight_children(&pane_ocr_sel, w, h) {
+                        for d in ocr_highlight_children(&pane_ocr_sel, cw, ch) {
                             pg = pg.child(d);
                         }
                     }
@@ -6208,6 +6337,9 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                 for (i, b) in boxes.iter().enumerate() {
                     let top = b.0 - scroll;
                     let (w, h) = (b.1, b.2);
+                    // 边框占掉 2px，覆盖层/选框按内容区尺寸定位
+                    let cw = (w - 2.0).max(1.0);
+                    let ch = (h - 2.0).max(1.0);
                     if top + h < -4.0 || top > pane_h + 4.0 {
                         continue;
                     }
@@ -6251,20 +6383,20 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                             pg = pg.child(
                                 div()
                                     .absolute()
-                                    .left(px(r[0] * w))
-                                    .top(px(r[1] * h))
-                                    .w(px(((r[2] - r[0]) * w).max(1.0)))
-                                    .h(px(((r[3] - r[1]) * h).max(1.0)))
+                                    .left(px(r[0] * cw))
+                                    .top(px(r[1] * ch))
+                                    .w(px(((r[2] - r[0]) * cw).max(1.0)))
+                                    .h(px(((r[3] - r[1]) * ch).max(1.0)))
                                     .bg(gpui::rgba(0x3b82f666)),
                             );
                         }
                     }
                     if let Some(ov) = pane_ocr.as_ref() {
                         if ov.page == Some(i) {
-                            for d in ocr_overlay_children(ov, w, h) {
+                            for d in ocr_overlay_children(ov, cw, ch) {
                                 pg = pg.child(d);
                             }
-                            for d in ocr_highlight_children(&pane_ocr_sel, w, h) {
+                            for d in ocr_highlight_children(&pane_ocr_sel, cw, ch) {
                                 pg = pg.child(d);
                             }
                         }
@@ -9054,6 +9186,10 @@ impl Render for Velo {
                     .border_1()
                     .border_color(gpui::rgba(0x00000024))
                     .overflow_hidden();
+                // 1px 边框会让内容区比盒子小 2px，而覆盖层是按内容区起算的：
+                // 直接用 disp_w/disp_h 定位，整页文字会沿右下方向漂一两个像素。
+                let page_w = (disp_w - 2.0).max(1.0);
+                let page_h = (disp_h - 2.0).max(1.0);
                 if let Some(im) = pdf_pages_snap.get(pdf_page).cloned().flatten() {
                     boxed = boxed.child(
                         img(gpui::ImageSource::Render(im))
@@ -9077,10 +9213,10 @@ impl Render for Velo {
                         boxed = boxed.child(
                             div()
                                 .absolute()
-                                .left(px(r[0] * disp_w))
-                                .top(px(r[1] * disp_h))
-                                .w(px(((r[2] - r[0]) * disp_w).max(1.0)))
-                                .h(px(((r[3] - r[1]) * disp_h).max(1.0)))
+                                .left(px(r[0] * page_w))
+                                .top(px(r[1] * page_h))
+                                .w(px(((r[2] - r[0]) * page_w).max(1.0)))
+                                .h(px(((r[3] - r[1]) * page_h).max(1.0)))
                                 .bg(gpui::rgba(0x3b82f666)),
                         );
                     }
@@ -9094,10 +9230,10 @@ impl Render for Velo {
                         boxed = boxed.child(
                             div()
                                 .absolute()
-                                .left(px(r[0] * disp_w))
-                                .top(px(r[1] * disp_h))
-                                .w(px(((r[2] - r[0]) * disp_w).max(1.0)))
-                                .h(px(((r[3] - r[1]) * disp_h).max(1.0)))
+                                .left(px(r[0] * page_w))
+                                .top(px(r[1] * page_h))
+                                .w(px(((r[2] - r[0]) * page_w).max(1.0)))
+                                .h(px(((r[3] - r[1]) * page_h).max(1.0)))
                                 .bg(if is_cur {
                                     gpui::rgba(0xff7a1a88)
                                 } else {
@@ -9114,10 +9250,10 @@ impl Render for Velo {
                 }
                 if let Some(ov) = ocr_overlay_snap.as_ref() {
                     if ov.page == Some(pdf_page) {
-                        for d in ocr_overlay_children(ov, disp_w, disp_h) {
+                        for d in ocr_overlay_children(ov, page_w, page_h) {
                             boxed = boxed.child(d);
                         }
-                        for d in ocr_highlight_children(&ocr_sel_rects_snap, disp_w, disp_h) {
+                        for d in ocr_highlight_children(&ocr_sel_rects_snap, page_w, page_h) {
                             boxed = boxed.child(d);
                         }
                     }

@@ -3301,7 +3301,8 @@ fn flatten_to_white(img: &image::RgbaImage) -> image::RgbaImage {
 /// 生成缩略图像素（最长边不超过 max_px）：PDF / 传统 AI 走 PDFium，EPS / 传统 AI 走 stet，
 /// 其它格式用 image crate 解码。供资源管理器缩略图提供程序调用。
 pub fn render_thumbnail_rgba(path: &Path, max_px: u32) -> Result<image::RgbaImage, String> {
-    let max_px = max_px.clamp(32, 2048);
+    // OCR 需要比缩略图更高的分辨率，上限放宽到 4096；缩略图调用方仍按自己传入的尺寸使用
+    let max_px = max_px.clamp(32, 4096);
     let ext = ext_of(path);
     if ext == "pdf" || (ext == "ai" && file_head_has_pdf(path)) {
         let img = crate::pdf::render_thumbnail(path, max_px)?;

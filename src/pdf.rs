@@ -27,6 +27,21 @@ pub fn display_width_for_points(pw: f32) -> u32 {
     (pw.max(1.0) * LOGICAL_PX_PER_PT).round().max(1.0) as u32
 }
 
+/// 判断是否为中日韩等全角字符（这类字之间不补空格）
+fn is_cjk(c: char) -> bool {
+    matches!(c as u32,
+        0x2E80..=0x9FFF | 0xF900..=0xFAFF | 0xFE30..=0xFE4F
+        | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE6 | 0x3000..=0x303F)
+}
+
+/// 中文标点：全角标点自带右侧留白，后面不能再补空格
+fn is_cjk_punct(c: char) -> bool {
+    matches!(
+        c,
+        '：' | '，' | '。' | '；' | '！' | '？' | '、' | '）' | '】' | '》' | '”' | '…' | '—' | '·'
+    )
+}
+
 /// 进程内所有 PDFium 调用（pdfium-render 封装的调用与下方直接 FFI 的局部渲染）串行化，
 /// 防止两条路径同时进入非线程安全的 PDFium 原生库。
 static PDF_LOCK: Mutex<()> = Mutex::new(());
@@ -585,6 +600,16 @@ pub struct TextChar {
     pub ch: char,
     pub rect: [f32; 4],
     pub line: usize,
+}
+
+/// 内嵌文本层合并后的一行：可直接交给 OCR 覆盖层渲染
+#[derive(Clone, Debug)]
+pub struct TextRun {
+    pub text: String,
+    /// 归一化墨迹框（未旋转页面，y 向下）
+    pub rect: [f32; 4],
+    /// 字号占页高的比例
+    pub em: f32,
 }
 
 /// 顺时针旋转 BGRA 像素 90/180/270 度（纯拷贝，无插值，不会降低清晰度）
@@ -1292,10 +1317,260 @@ impl PdfDocState {
         out
     }
 
+    /// 页面内嵌文本层按行/分栏合并成文本行，供 OCR 覆盖层直接复用。
+    ///
+    /// 原生 PDF 的文字位置、字号都是精确的，比任何 OCR 都贴得准；
+    /// 只有扫描件（没有文本层）才需要走 OCR 推理。
+    /// 返回坐标为未旋转页面的归一化坐标，em 为字号占页高的比例。
+    pub fn text_runs(&self, index: usize) -> Vec<TextRun> {
+        if index >= self.pages {
+            return Vec::new();
+        }
+        let _guard = lock_pdfium();
+        let Ok(page) = self.doc.pages().get(index as i32) else {
+            return Vec::new();
+        };
+        let Ok(text) = page.text() else {
+            return Vec::new();
+        };
+        let (pw, ph) = self.page_sizes.get(index).copied().unwrap_or((595.0, 842.0));
+        let (pw, ph) = (pw.max(1.0), ph.max(1.0));
+        struct Raw {
+            ch: char,
+            x0: f32,
+            y0: f32,
+            x1: f32,
+            y1: f32,
+            font: f32,
+        }
+        let norm = |b: &pdfium_render::prelude::PdfRect| -> [f32; 4] {
+            let x0 = (b.left().value / pw).clamp(0.0, 1.0);
+            let x1 = (b.right().value / pw).clamp(0.0, 1.0);
+            let y0 = (1.0 - b.top().value / ph).clamp(0.0, 1.0);
+            let y1 = (1.0 - b.bottom().value / ph).clamp(0.0, 1.0);
+            [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]
+        };
+        let mut chars: Vec<Raw> = Vec::new();
+        for ch in text.chars().iter() {
+            let Some(c) = ch.unicode_char() else {
+                continue;
+            };
+            if c == '\r' || c == '\n' || c == '\u{0}' {
+                continue;
+            }
+            let font_pt = ch.scaled_font_size().value.max(1.0);
+            let rect = match ch.tight_bounds().or_else(|_| ch.loose_bounds()) {
+                Ok(b) => norm(&b),
+                Err(_) => {
+                    // 空格等没有可见轮廓的字符：用原点 + 字宽 0.28em 估一个位置
+                    let Ok((ox, _)) = ch.origin() else {
+                        continue;
+                    };
+                    let x0 = (ox.value / pw).clamp(0.0, 1.0);
+                    let wnorm = (font_pt * 0.28 / pw).max(0.001);
+                    [x0, 0.45, (x0 + wnorm).min(1.0), (0.45 + font_pt / ph).min(1.0)]
+                }
+            };
+            if rect[2] - rect[0] < 0.0002 && !c.is_whitespace() {
+                continue;
+            }
+            chars.push(Raw {
+                ch: c,
+                x0: rect[0],
+                y0: rect[1],
+                x1: rect[2],
+                y1: rect[3],
+                font: font_pt / ph,
+            });
+        }
+        if chars.is_empty() {
+            return Vec::new();
+        }
+        chars.sort_by(|a, b| {
+            let ay = (a.y0 + a.y1) * 0.5;
+            let by = (b.y0 + b.y1) * 0.5;
+            ay.partial_cmp(&by)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.x0.partial_cmp(&b.x0).unwrap_or(std::cmp::Ordering::Equal))
+        });
+        // 按纵向中心聚类成行，容差取行内字号的一半
+        let mut lines: Vec<(f32, f32, Vec<Raw>)> = Vec::new();
+        for c in chars {
+            let yc = (c.y0 + c.y1) * 0.5;
+            let tol = c.font * 0.5;
+            match lines.last_mut() {
+                Some((cy, cf, list)) if (yc - *cy).abs() <= tol.max(*cf * 0.5) => {
+                    let n = list.len() as f32;
+                    *cy = (*cy * n + yc) / (n + 1.0);
+                    list.push(c);
+                }
+                _ => lines.push((yc, c.font, vec![c])),
+            }
+        }
+        let mut out: Vec<TextRun> = Vec::new();
+        for (_, _, mut list) in lines {
+            list.sort_by(|a, b| a.x0.partial_cmp(&b.x0).unwrap_or(std::cmp::Ordering::Equal));
+            // 行内字号取非空白字符的最大值：pdfium 会给排版间隙生成 1pt、零宽的“空格”字符，
+            // 用它们的字号判断分栏间距会把一行拆得七零八落。
+            let line_font = list
+                .iter()
+                .filter(|c| !c.ch.is_whitespace())
+                .map(|c| c.font)
+                .fold(0.0f32, f32::max)
+                .max(0.004);
+            let mut run: Vec<Raw> = Vec::new();
+            let mut flush = |run: &mut Vec<Raw>, out: &mut Vec<TextRun>| {
+                if run.is_empty() {
+                    return;
+                }
+                // 先量一下这一行「字内间隙」的典型值：等宽/代码字体每个字都带很宽的字侧留白，
+                // 用固定阈值会把 "user" 拆成 "u se r"。真实词距通常明显大于字内间隙，
+                // 所以拿中位数当基线，按倍数判断。
+                let mut gaps: Vec<f32> = Vec::new();
+                let mut g_prev: Option<f32> = None;
+                for c in run.iter() {
+                    if c.ch.is_whitespace() {
+                        continue;
+                    }
+                    if let Some(px1) = g_prev {
+                        gaps.push(c.x0 - px1);
+                    }
+                    g_prev = Some(c.x1);
+                }
+                let gap_thr = if gaps.len() >= 4 {
+                    gaps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                    let med = gaps[gaps.len() / 2].max(0.0);
+                    (med * 1.75).max(line_font * 0.16)
+                } else {
+                    line_font * 0.22
+                };
+                let mut text = String::new();
+                let mut prev_x1 = 0.0f32;
+                let mut prev_ch = ' ';
+                let mut saw_space = false;
+                let mut x0 = f32::MAX;
+                let mut y0 = f32::MAX;
+                let mut x1 = f32::MIN;
+                let mut y1 = f32::MIN;
+                let mut fonts: Vec<f32> = Vec::new();
+                for c in run.iter() {
+                    if c.ch.is_whitespace() {
+                        // 记录“这里有一个空格字符”，但不更新 prev_x1/prev_ch：
+                        // 词距要看前后可见字符的实际间隙，空格字符本身可能是 1pt 占位符。
+                        saw_space = true;
+                        continue;
+                    }
+                    // 是否补空格：
+                    // ① 中文与中文之间、中文标点前后一律不补；
+                    // ② 「第1章」「2024年」「10」这类中文/数字紧贴的情况不补；
+                    // ③ 中英交界处，真实空格字符或 0.35em 以上的空白才算空格；
+                    // ④ 纯西文之间 0.22em 以上才算空格（字距调整会有 0.15em 左右的假间隙）。
+                    let gap = c.x0 - prev_x1;
+                    let both_cjk = is_cjk(prev_ch) && is_cjk(c.ch);
+                    let digit_edge = (is_cjk(prev_ch) && c.ch.is_ascii_digit())
+                        || (prev_ch.is_ascii_digit() && is_cjk(c.ch));
+                    let digit_pair = prev_ch.is_ascii_digit() && c.ch.is_ascii_digit();
+                    // 页码/编号里的「1.1」「3.9」不能拆成「1 . 1」
+                    let num_dot = (prev_ch.is_ascii_digit() && c.ch == '.')
+                        || (prev_ch == '.' && c.ch.is_ascii_digit());
+                    let punct_edge = is_cjk_punct(prev_ch) || is_cjk_punct(c.ch);
+                    // 代码里的 `.` `(` `)` 等符号两侧不该有空格：「User.query」「first()」
+                    let ascii_tight = matches!(c.ch, '.' | ',' | ':' | ';' | ')' | ']' | '}')
+                        || matches!(prev_ch, '(' | '[' | '{')
+                        // 英文里句号后面不会紧跟小写字母，这里基本是「Movie.query」这类成员访问
+                        || (prev_ch == '.' && (c.ch.is_ascii_lowercase() || c.ch.is_ascii_digit()))
+                        || (prev_ch == '\'' && gap < line_font * 0.2)
+                        // 「}}'s」「x' y」：右括号/引号紧跟撇号、撇号紧跟字母时都不该断
+                        || (matches!(prev_ch, '}' | ')' | ']') && matches!(c.ch, '\'' | '"'))
+                        || (prev_ch == '\'' && c.ch.is_ascii_alphanumeric());
+                    let ascii_word = prev_ch.is_ascii_alphanumeric() && c.ch.is_ascii_alphanumeric();
+                    let need_space = if both_cjk
+                        || digit_edge
+                        || digit_pair
+                        || num_dot
+                        || punct_edge
+                        || ascii_tight
+                    {
+                        false
+                    } else if ascii_word {
+                        // 同一个西文单词内部：pdfium 的字距调整会插入 1pt 的「空格」占位符，
+                        // 直接当真空格会把「Flask」切成「F lask」。真正的词间空格至少 0.18em；
+                        // 例外是小写接大写（Flask Web），排版上这里必然是词边界。
+                        if saw_space && prev_ch.is_ascii_lowercase() && c.ch.is_ascii_uppercase() {
+                            true
+                        } else {
+                            gap > gap_thr.max(line_font * 0.18)
+                        }
+                    } else if saw_space && gap > line_font * 0.12 {
+                        true
+                    } else if is_cjk(prev_ch) || is_cjk(c.ch) {
+                        gap > line_font * 0.35
+                    } else if saw_space {
+                        gap > gap_thr
+                    } else {
+                        // 两端都不是空格字符：引号、斜杠这类窄字形在字身框里本就靠边，
+                        // 用墨迹包围盒算出来的「间隙」能被放大到 0.4em 以上（'index.html' 就会
+                        // 变成 'index.html '）。真空格在 pdfium 里几乎都会带一个空白字符，
+                        // 只有缺口特别大（> 0.6em）才当作无空白字符的宽间距处理。
+                        gap > line_font * 0.6
+                    };
+                    if need_space && !text.is_empty() && !text.ends_with(' ') {
+                        text.push(' ');
+                    }
+                    text.push(c.ch);
+                    fonts.push(c.font);
+                    x0 = x0.min(c.x0);
+                    y0 = y0.min(c.y0);
+                    x1 = x1.max(c.x1);
+                    y1 = y1.max(c.y1);
+                    prev_x1 = c.x1;
+                    prev_ch = c.ch;
+                    saw_space = false;
+                }
+                let text = text.trim().to_string();
+                // 整页大小的文本框通常是图片替代描述，不适合覆盖渲染
+                let ok = !text.is_empty()
+                    && x0 < x1
+                    && y0 < y1
+                    && !(x1 - x0 > 0.92 && y1 - y0 > 0.35);
+                if ok {
+                    fonts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                    let em = fonts
+                        .get(fonts.len() / 2)
+                        .copied()
+                        .unwrap_or((y1 - y0).max(0.004));
+                    out.push(TextRun {
+                        text,
+                        rect: [x0, y0, x1, y1],
+                        em,
+                    });
+                }
+                run.clear();
+            };
+            for c in list {
+                if let Some(prev) = run.last() {
+                    let gap = c.x0 - prev.x1;
+                    if gap > line_font * 1.6 {
+                        flush(&mut run, &mut out);
+                    }
+                }
+                run.push(c);
+            }
+            flush(&mut run, &mut out);
+        }
+        out
+    }
+
     /// 打印用的光栅宽度（按 150 DPI）
     pub fn print_width_for(&self, index: usize) -> u32 {
         let (pw, _) = self.page_sizes.get(index).copied().unwrap_or((595.0, 842.0));
         ((pw / 72.0 * 150.0).round() as u32).clamp(600, 3600)
+    }
+
+    /// OCR 用的光栅宽度：按 260 DPI 换算（10pt 正文约 36px 高），并限制在合理像素预算内
+    pub fn ocr_width_for(&self, index: usize) -> u32 {
+        let (pw, _) = self.page_sizes.get(index).copied().unwrap_or((595.0, 842.0));
+        ((pw / 72.0 * 260.0).round() as u32).clamp(1600, 3400)
     }
 }
 
