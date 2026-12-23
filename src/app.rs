@@ -802,10 +802,12 @@ fn rgb_from_triplet(c: [u8; 3]) -> gpui::Rgba {
 
 fn ocr_line_display_text<'a>(l: &'a OcrOverlayLine, show_translated: bool) -> &'a str {
     if show_translated {
-        l.translated
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(&l.ocr)
+        // 段落后续行在段落合并翻译时存储为空串，表示文字已并入段落首行，这里不能回退成原文
+        match l.translated.as_deref() {
+            Some(s) if !s.trim().is_empty() => s,
+            Some(_) => "",
+            None => &l.ocr,
+        }
     } else {
         &l.ocr
     }
@@ -1062,6 +1064,187 @@ fn wrap_text_rows(text: &str, max_w: f32, font: f32) -> (Vec<String>, bool) {
     (rows, midword)
 }
 
+/// 判断段落归属用的纯几何信息（不依赖 OCR / 覆盖层具体类型，两处可共用同一套分组规则）
+struct ParaItem<'a> {
+    idx: usize,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    em: f32,
+    text: &'a str,
+    fg: [u8; 3],
+    bg: [u8; 3],
+}
+
+fn para_color_close(a: [u8; 3], b: [u8; 3], tol: i16) -> bool {
+    (a[0] as i16 - b[0] as i16).abs() <= tol
+        && (a[1] as i16 - b[1] as i16).abs() <= tol
+        && (a[2] as i16 - b[2] as i16).abs() <= tol
+}
+
+fn para_ends_sentence(s: &str) -> bool {
+    let t = s.trim_end();
+    let t = t.trim_end_matches(|c: char| {
+        matches!(
+            c,
+            '"' | '\'' | '”' | '’' | '」' | '』' | '）' | ')' | ']' | '】'
+        )
+    });
+    t.chars()
+        .last()
+        .map_or(false, |c| matches!(c, '。' | '．' | '.' | '!' | '?' | '！' | '？' | '…' | '：' | ':' | '；' | ';'))
+}
+
+/// 与当前行处于同一栏（左边线、字号、颜色都接近）的最右边界
+fn para_column_right(items: &[ParaItem], p: &ParaItem, pem: f32) -> f32 {
+    let mut right = p.x1;
+    for o in items {
+        if (o.x0 - p.x0).abs() <= pem * 1.2
+            && (o.em - p.em).abs() <= pem * 0.25
+            && para_color_close(o.fg, p.fg, 48)
+        {
+            right = right.max(o.x1);
+        }
+    }
+    right
+}
+
+fn para_continues(p: &ParaItem, n: &ParaItem, items: &[ParaItem]) -> bool {
+    let pem = if p.em > 0.0 { p.em } else { (p.y1 - p.y0) / 0.78 };
+    let nem = if n.em > 0.0 { n.em } else { (n.y1 - n.y0) / 0.78 };
+    if pem <= 0.0 || nem <= 0.0 || !(0.8..=1.25).contains(&(nem / pem)) {
+        return false;
+    }
+    if !para_color_close(p.bg, n.bg, 40) {
+        // 前景色不强行要求一致：同一段里可能夹着蓝色超链接、加粗词等异色文字
+        return false;
+    }
+    if n.y0 <= p.y0 {
+        return false;
+    }
+    let pitch = n.y0 - p.y0;
+    if !(pem * 0.9..=pem * 2.05).contains(&pitch) {
+        return false;
+    }
+    let gap = n.y0 - p.y1;
+    if gap < -pem * 0.35 || gap > pem * 0.95 {
+        return false;
+    }
+    if (n.x0 - p.x0).abs() > pem * 0.6 {
+        return false;
+    }
+    let overlap = n.x1.min(p.x1) - n.x0.max(p.x0);
+    let min_w = (n.x1 - n.x0).min(p.x1 - p.x0);
+    if overlap < min_w * 0.6 {
+        return false;
+    }
+    // 上一行必须一直排到本栏右边界，才说明它是被折行的段落行而不是目录/列表里的一条短条目
+    let col_right = para_column_right(items, p, pem);
+    let short_tol = (pem * 2.2).max(0.02);
+    if p.x1 < col_right - short_tol {
+        return false;
+    }
+    // 若下一行本身也是短行（段落末行），它应当以句末标点结尾；
+    // 目录条目、标题这类没有句末标点的短行不会被误并进段落
+    if n.x1 < col_right - short_tol && !para_ends_sentence(n.text) {
+        return false;
+    }
+    true
+}
+
+/// 把同一段落的连续行归为一组，返回每组在 items 中的下标列表（含单行成组）。
+/// 分组规则：同一栏、字号颜色一致、行距正常、上一行占满栏宽、下一行是长行或以句末标点收尾。
+fn group_ocr_paragraphs(items: &[ParaItem]) -> Vec<Vec<usize>> {
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by(|&a, &b| {
+        items[a]
+            .y0
+            .partial_cmp(&items[b].y0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                items[a]
+                    .x0
+                    .partial_cmp(&items[b].x0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for pos in order {
+        let mut best: Option<(usize, f32)> = None;
+        for (gi, g) in groups.iter().enumerate() {
+            let prev = *g.last().unwrap();
+            if para_continues(&items[prev], &items[pos], items) {
+                let dy = items[pos].y0 - items[prev].y0;
+                if best.map_or(true, |(_, d)| dy < d) {
+                    best = Some((gi, dy));
+                }
+            }
+        }
+        match best {
+            Some((gi, _)) => groups[gi].push(pos),
+            None => groups.push(vec![pos]),
+        }
+    }
+    groups
+}
+
+/// 把同一段落的各行文字拼回一段：英文断行补空格、行尾连字符断词直接续接、CJK 之间不补空格
+fn join_para_lines(parts: &[&str]) -> String {
+    let mut out = String::new();
+    for part in parts {
+        let t = part.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if out.is_empty() {
+            out.push_str(t);
+            continue;
+        }
+        let last = out.chars().last().unwrap();
+        let first = t.chars().next().unwrap();
+        if last == '-'
+            && out
+                .chars()
+                .rev()
+                .nth(1)
+                .map_or(false, |c| c.is_alphabetic())
+            && first.is_alphabetic()
+        {
+            out.pop();
+            out.push_str(t);
+        } else if last.is_ascii() && !last.is_whitespace() && first.is_ascii() && !first.is_whitespace() {
+            out.push(' ');
+            out.push_str(t);
+        } else {
+            out.push_str(t);
+        }
+    }
+    out
+}
+
+/// 把按段落翻译得到的结果摊回逐行数组：段落首行存整段译文，后续行存空串占位（表示已并入首行）
+fn map_group_translations(
+    groups: &[Vec<usize>],
+    total_lines: usize,
+    group_results: &[String],
+) -> Vec<String> {
+    let mut out = vec![String::new(); total_lines];
+    for (gi, g) in groups.iter().enumerate() {
+        let Some(&anchor) = g.first() else { continue };
+        if anchor >= out.len() {
+            continue;
+        }
+        out[anchor] = group_results.get(gi).cloned().unwrap_or_default();
+        for &mi in &g[1..] {
+            if mi < out.len() {
+                out[mi] = String::new();
+            }
+        }
+    }
+    out
+}
+
 /// 生成覆盖在页面/图片上的 OCR（或译文）文本层，坐标按页面显示尺寸换算。
 fn ocr_overlay_children(snap: &OcrOverlaySnap, page_w: f32, page_h: f32) -> Vec<Div> {
     let mut backgrounds = Vec::with_capacity(snap.lines.len());
@@ -1069,16 +1252,49 @@ fn ocr_overlay_children(snap: &OcrOverlaySnap, page_w: f32, page_h: f32) -> Vec<
     if page_w <= 1.0 || page_h <= 1.0 {
         return backgrounds;
     }
+    // 译文视图按段落整体重排：先把同一段落的连续行分好组，段落只在首行位置渲染一整块文字，
+    // 后续行的原文字被各自的背景块盖掉，不再各缩各的字号
+    let para_groups: Vec<Vec<usize>> = if snap.show_translated {
+        let items: Vec<ParaItem> = snap
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.x1 > l.x0 && l.y1 > l.y0 && !l.ocr.trim().is_empty())
+            .map(|(i, l)| ParaItem {
+                idx: i,
+                x0: l.x0,
+                y0: l.y0,
+                x1: l.x1,
+                y1: l.y1,
+                em: l.em,
+                text: &l.ocr,
+                fg: l.fg,
+                bg: l.bg,
+            })
+            .collect();
+        group_ocr_paragraphs(&items)
+            .into_iter()
+            .map(|g| g.into_iter().map(|pos| items[pos].idx).collect())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    // 每行在段落里的角色：(组号, 组内位置, 组大小)，不在多行段落里时组号为 usize::MAX
+    let mut para_role: Vec<(usize, usize, usize)> = vec![(usize::MAX, 0, 0); snap.lines.len()];
+    for (gi, g) in para_groups.iter().enumerate() {
+        if g.len() < 2 {
+            continue;
+        }
+        for (pos, &li) in g.iter().enumerate() {
+            para_role[li] = (gi, pos, g.len());
+        }
+    }
     for (idx, l) in snap.lines.iter().enumerate() {
-        let text = if snap.show_translated {
-            l.translated
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(&l.ocr)
-        } else {
-            &l.ocr
-        };
-        if text.trim().is_empty() {
+        let hidden_cont = snap.show_translated
+            && para_role[idx].0 != usize::MAX
+            && para_role[idx].1 > 0;
+        let text = ocr_line_display_text(l, snap.show_translated);
+        if text.trim().is_empty() && !hidden_cont {
             continue;
         }
         // 当前显示的是译文（而不是原文 / 翻译失败回退的原文）
@@ -1206,6 +1422,74 @@ fn ocr_overlay_children(snap: &OcrOverlaySnap, page_w: f32, page_h: f32) -> Vec<
                 .h(px(h + pad_top + pad_bot))
                 .bg(rgb_from_triplet(l.bg)),
         );
+        if hidden_cont {
+            // 段落后续行：原文已被上面的背景盖掉，译文整段画在首行位置
+            continue;
+        }
+        if snap.show_translated && para_role[idx].0 != usize::MAX && para_role[idx].1 == 0 {
+            // 段落首行：把整段译文作为一块重排，使用首行字号，可用宽度为整栏、可用高度到下方最近元素
+            let members = &para_groups[para_role[idx].0];
+            let mut px0 = l.x0;
+            let mut py0 = l.y0;
+            let mut px1 = l.x1;
+            for &mi in members {
+                let m = &snap.lines[mi];
+                px0 = px0.min(m.x0);
+                py0 = py0.min(m.y0);
+                px1 = px1.max(m.x1);
+            }
+            let para_x = px0 * page_w;
+            let para_y = py0 * page_h;
+            let para_w = ((px1 - px0) * page_w).max(1.0);
+            let mut slot_bottom = 1.0 - 0.008;
+            for (j, o) in snap.lines.iter().enumerate() {
+                if members.contains(&j) {
+                    continue;
+                }
+                if o.y0 < py0 + 0.001 {
+                    continue;
+                }
+                let ox = o.x1.min(px1) - o.x0.max(px0);
+                if ox > 0.002 && o.y0 < slot_bottom {
+                    slot_bottom = o.y0;
+                }
+            }
+            let avail_h = ((slot_bottom - py0) * page_h).max(h);
+            let min_font = (base_font * 0.45).max(4.0);
+            let mut f = ((base_font * 2.0).round() / 2.0).max(min_font);
+            let max_w = (para_w * 0.985).max(w);
+            let (mut rows, mut midword) = wrap_text_rows(text, max_w, f);
+            while f > min_font {
+                let over_h = (rows.len() as f32) * f * TRANSLATE_LH > avail_h + 0.5;
+                let word_bad = midword && f > base_font * 0.70;
+                if !over_h && !word_bad {
+                    break;
+                }
+                f = (f - 0.5).max(min_font);
+                let r = wrap_text_rows(text, max_w, f);
+                rows = r.0;
+                midword = r.1;
+            }
+            let lh = f * TRANSLATE_LH;
+            let txp = para_x.round();
+            for (r, row) in rows.into_iter().enumerate() {
+                texts.push(
+                    div()
+                        .absolute()
+                        .left(px(txp))
+                        .top(px((para_y + r as f32 * lh).round()))
+                        .w(px(para_w))
+                        .h(px(lh))
+                        .whitespace_nowrap()
+                        .text_size(px(f))
+                        .line_height(px(lh))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgb_from_triplet(l.fg))
+                        .child(row),
+                );
+            }
+            continue;
+        }
         if let Some((rows, f)) = wrapped {
             // 多行译文：逐行绝对定位，行距按缩小后的字号计算，整块在原始行框附近居中
             let lh = f * TRANSLATE_LH;
@@ -4440,15 +4724,23 @@ fn file_starts_with_pdf(path: &Path) -> bool {
     }
 
     fn copy_ocr_text(&mut self, cx: &mut Context<Self>) {
-        if let OcrUi::Done {
-            text, translation, ..
-        } = &self.ocr_ui
-        {
+        if let OcrUi::Done { text, translation, .. } = &self.ocr_ui {
             let shown = if self.ocr_show_translation {
-                translation
-                    .as_ref()
-                    .map(|v| v.join("\n"))
-                    .unwrap_or_else(|| text.clone())
+                match translation {
+                    Some(t) => {
+                        let parts: Vec<&str> = t
+                            .iter()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|s| s.as_str())
+                            .collect();
+                        if parts.is_empty() {
+                            text.clone()
+                        } else {
+                            parts.join("\n")
+                        }
+                    }
+                    None => text.clone(),
+                }
             } else {
                 text.clone()
             };
@@ -4462,16 +4754,49 @@ fn file_starts_with_pdf(path: &Path) -> bool {
         if self.ocr_translating {
             return;
         }
-        let line_texts: Vec<String> = match &self.ocr_ui {
-            OcrUi::Done { lines, .. } if !lines.is_empty() => {
-                lines.iter().map(|l| l.text.clone()).collect()
-            }
+        let lines_all: Vec<crate::ocr::OcrLine> = match &self.ocr_ui {
+            OcrUi::Done { lines, .. } if !lines.is_empty() => lines.clone(),
             _ => return,
         };
+        if lines_all.iter().all(|l| l.text.trim().is_empty()) {
+            self.show_toast("没有可翻译的文字".to_string(), cx);
+            return;
+        }
+        // 与覆盖层渲染共用同一套段落分组规则：同段多行合成一段送翻译，译文再整段重排回原段落区域
+        let groups: Vec<Vec<usize>> = {
+            let items: Vec<ParaItem> = lines_all
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| l.x1 > l.x0 && l.y1 > l.y0 && !l.text.trim().is_empty())
+                .map(|(i, l)| ParaItem {
+                    idx: i,
+                    x0: l.x0,
+                    y0: l.y0,
+                    x1: l.x1,
+                    y1: l.y1,
+                    em: l.em,
+                    text: &l.text,
+                    fg: l.fg,
+                    bg: l.bg,
+                })
+                .collect();
+            group_ocr_paragraphs(&items)
+                .into_iter()
+                .map(|g| g.into_iter().map(|pos| items[pos].idx).collect())
+                .collect()
+        };
+        let line_texts: Vec<String> = groups
+            .iter()
+            .map(|g| {
+                let parts: Vec<&str> = g.iter().map(|&i| lines_all[i].text.as_str()).collect();
+                join_para_lines(&parts)
+            })
+            .collect();
         if line_texts.iter().all(|t| t.trim().is_empty()) {
             self.show_toast("没有可翻译的文字".to_string(), cx);
             return;
         }
+        let total_lines = lines_all.len();
         let target = self.ocr_target.clone();
         let src = crate::translate::detect_language(&line_texts.join("\n"));
         if src == target {
@@ -4528,7 +4853,7 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                     match result {
                         Ok(outcome) => {
                             let failed = outcome.failed;
-                            let new_lines = outcome.lines;
+                            let new_lines = map_group_translations(&groups, total_lines, &outcome.lines);
                             let mut applied = false;
                             if let OcrUi::Done {
                                 translation,
@@ -4547,7 +4872,7 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                                 cx.notify();
                                 if failed > 0 {
                                     this.show_toast(
-                                        format!("翻译完成，{failed} 行失败已保留原文"),
+                                        format!("翻译完成，{failed} 处失败已保留原文"),
                                         cx,
                                     );
                                 } else {
