@@ -465,6 +465,12 @@ fn main() {
             }
         }
     }
+    // 语言检测诊断：velo.exe --detect-lang <文本...>，输出检测到的源语言代码
+    if raw_args.get(1).map(|s| s == "--detect-lang").unwrap_or(false) {
+        let text = raw_args[2..].join(" ");
+        eprintln!("{}", crate::translate::detect_language(&text));
+        std::process::exit(0);
+    }
     // 文本层诊断：velo.exe --textlayer <PDF> [页码]，输出每行精确坐标（单位：归一化）
     if raw_args.get(1).map(|s| s == "--textlayer").unwrap_or(false) {
         let Some(input) = raw_args.get(2).map(std::path::PathBuf::from) else {

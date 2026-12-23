@@ -449,10 +449,8 @@ enum CtxAction {
     SelectAllText,
     ToggleBookmark,
     OcrCurrent,
-    OcrTranslateZh,
-    OcrTranslateEn,
-    OcrTranslateJa,
-    OcrTranslateKo,
+    /// 翻译为指定目标语言（BCP-47 语言码，与 translate::Lang::code 一致）
+    OcrTranslate(&'static str),
     OcrToggleTranslation,
     OcrToggleOverlay,
     OcrCopyText,
@@ -5720,10 +5718,15 @@ fn file_starts_with_pdf(path: &Path) -> bool {
         }
         let mut translate_menu: Vec<CtxEntry> = Vec::new();
         if ocr_here && ocr_has_lines {
-            translate_menu.push(act("中文", CtxAction::OcrTranslateZh));
-            translate_menu.push(act("English", CtxAction::OcrTranslateEn));
-            translate_menu.push(act("日本語", CtxAction::OcrTranslateJa));
-            translate_menu.push(act("한국어", CtxAction::OcrTranslateKo));
+            for l in crate::translate::COMMON_LANGUAGES {
+                translate_menu.push(act(&l.label(), CtxAction::OcrTranslate(l.code)));
+            }
+            if !crate::translate::MORE_LANGUAGES.is_empty() {
+                translate_menu.push(sep());
+                for l in crate::translate::MORE_LANGUAGES {
+                    translate_menu.push(act(&l.label(), CtxAction::OcrTranslate(l.code)));
+                }
+            }
         }
 
         if let Some(edit) = tab.edit.as_ref() {
@@ -5867,10 +5870,7 @@ fn file_starts_with_pdf(path: &Path) -> bool {
                 self.toggle_pdf_bookmark(page, cx);
             }
             CtxAction::OcrCurrent => self.start_ocr_current(cx),
-            CtxAction::OcrTranslateZh => self.translate_ocr_to("zh-CN", cx),
-            CtxAction::OcrTranslateEn => self.translate_ocr_to("en", cx),
-            CtxAction::OcrTranslateJa => self.translate_ocr_to("ja", cx),
-            CtxAction::OcrTranslateKo => self.translate_ocr_to("ko", cx),
+            CtxAction::OcrTranslate(code) => self.translate_ocr_to(code, cx),
             CtxAction::OcrToggleTranslation => self.toggle_ocr_text_mode(cx),
             CtxAction::OcrToggleOverlay => self.toggle_ocr_overlay(cx),
             CtxAction::OcrCopyText => self.copy_ocr_text(cx),
@@ -12185,7 +12185,7 @@ impl Render for Velo {
             let vp_w = f32::from(vp.width);
             let vp_h = f32::from(vp.height);
             let menu_w = 204.0;
-            let sub_w = 148.0;
+            let sub_w = 178.0;
             let item_h = 27.0;
             let sep_h = 7.0;
             let pad = 6.0;
@@ -12342,7 +12342,10 @@ impl Render for Velo {
                 )
                 .child(menu);
             if let Some((idx, sub_items)) = sub_open {
-                let sub_h: f32 = sub_items.iter().map(entry_h).sum::<f32>() + pad * 2.0;
+                let raw_sub_h: f32 = sub_items.iter().map(entry_h).sum::<f32>() + pad * 2.0;
+                // 语种条目较多，超出窗口高度时限制高度并在子菜单内滚动
+                let sub_h = raw_sub_h.min(vp_h - 16.0);
+                let scrollable = raw_sub_h > sub_h + 0.5;
                 let top_off: f32 = items[..idx].iter().map(entry_h).sum::<f32>() + pad;
                 let sx = if x + menu_w + sub_w + 10.0 <= vp_w {
                     x + menu_w - 4.0
@@ -12363,8 +12366,13 @@ impl Render for Velo {
                     .rounded(px(9.))
                     .bg(pal.pane)
                     .border_1()
-                    .border_color(pal.border)
-                    .overflow_hidden()
+                    .border_color(pal.border);
+                sp = if scrollable {
+                    sp.max_h(px(sub_h)).overflow_y_scroll()
+                } else {
+                    sp.overflow_hidden()
+                };
+                sp = sp
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|_, _: &gpui::MouseDownEvent, _w, cx| {
