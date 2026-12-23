@@ -966,6 +966,102 @@ fn text_weight(s: &str) -> f32 {
     s.chars().map(char_weight).sum::<f32>().max(0.5)
 }
 
+/// 译文多行行高系数（相对字号）。必须 >= 1.25，否则固定行高的行盒会把字形上沿裁掉。
+const TRANSLATE_LH: f32 = 1.32;
+
+/// 按字宽估算把文本折成多行：拉丁词尽量整词换行，CJK 字符可任意断行，
+/// 超长单词（网址、代码标识符）按字符硬断。
+/// 返回（行列表，是否发生了单词内部硬断行）
+fn wrap_text_rows(text: &str, max_w: f32, font: f32) -> (Vec<String>, bool) {
+    let max_units = (max_w / (font * 1.03)).max(0.5);
+    let mut midword = false;
+    // 先切成不可拆的单元：换行符、空白、单个 CJK 字符、连续 ASCII 单词
+    let mut units: Vec<String> = Vec::new();
+    let mut word = String::new();
+    for ch in text.chars() {
+        if ch == '\n' || ch == '\r' {
+            if !word.is_empty() {
+                units.push(std::mem::take(&mut word));
+            }
+            if ch == '\n' {
+                units.push("\n".to_string());
+            }
+        } else if ch == ' ' || ch == '\t' || ch == '\u{3000}' {
+            if ch == '\u{3000}' {
+                // 全角空格视作可断行位置，直接丢弃
+                if !word.is_empty() {
+                    units.push(std::mem::take(&mut word));
+                }
+                units.push(" ".to_string());
+                continue;
+            }
+            if !word.is_empty() {
+                units.push(std::mem::take(&mut word));
+            }
+            units.push(" ".to_string());
+        } else if !ch.is_ascii() {
+            if !word.is_empty() {
+                units.push(std::mem::take(&mut word));
+            }
+            units.push(ch.to_string());
+        } else {
+            word.push(ch);
+        }
+    }
+    if !word.is_empty() {
+        units.push(word);
+    }
+    let mut rows: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut cur_w = 0.0f32;
+    for u in units {
+        if u == "\n" {
+            rows.push(cur.trim_end().to_string());
+            cur.clear();
+            cur_w = 0.0;
+            continue;
+        }
+        if u == " " {
+            if cur.is_empty() {
+                continue;
+            }
+            cur.push(' ');
+            cur_w += 0.30;
+            continue;
+        }
+        let uw: f32 = u.chars().map(char_weight).sum();
+        if cur_w + uw > max_units && !cur.trim().is_empty() {
+            rows.push(cur.trim_end().to_string());
+            cur.clear();
+            cur_w = 0.0;
+        }
+        if uw > max_units {
+            let multi_char = u.chars().count() > 1;
+            let mut pieces = 0usize;
+            for c in u.chars() {
+                let cw = char_weight(c);
+                if cur_w + cw > max_units && !cur.is_empty() {
+                    rows.push(std::mem::take(&mut cur));
+                    cur_w = 0.0;
+                    pieces += 1;
+                }
+                cur.push(c);
+                cur_w += cw;
+            }
+            if multi_char && pieces > 0 {
+                midword = true;
+            }
+        } else {
+            cur.push_str(&u);
+            cur_w += uw;
+        }
+    }
+    if !cur.trim().is_empty() || rows.is_empty() {
+        rows.push(cur.trim_end().to_string());
+    }
+    (rows, midword)
+}
+
 /// 生成覆盖在页面/图片上的 OCR（或译文）文本层，坐标按页面显示尺寸换算。
 fn ocr_overlay_children(snap: &OcrOverlaySnap, page_w: f32, page_h: f32) -> Vec<Div> {
     let mut backgrounds = Vec::with_capacity(snap.lines.len());
@@ -985,6 +1081,9 @@ fn ocr_overlay_children(snap: &OcrOverlaySnap, page_w: f32, page_h: f32) -> Vec<
         if text.trim().is_empty() {
             continue;
         }
+        // 当前显示的是译文（而不是原文 / 翻译失败回退的原文）
+        let translated_view = snap.show_translated
+            && matches!(l.translated.as_deref(), Some(t) if !t.trim().is_empty() && t != l.ocr);
         let x = l.x0 * page_w;
         let y = l.y0 * page_h;
         let w = ((l.x1 - l.x0) * page_w).max(1.0);
@@ -1014,16 +1113,55 @@ fn ocr_overlay_children(snap: &OcrOverlaySnap, page_w: f32, page_h: f32) -> Vec<
         let fit_w = (text_w * 0.985) / (text_weight(text) * 1.03);
         // 译文字号可能比原文小：用原文字宽反推的上限兜底，避免 OCR 框把多行合成一行时字号过大
         let orig_fit = (w * 0.995) / (text_weight(&l.ocr).max(1.0) * 1.03);
-        let font = em_px.min(fit_w).min(orig_fit * 1.02).clamp(4.0, 96.0);
         // PDF 自带文本层时字号是确定的（score 记 1.0），不该被字宽估算压小：
         // 估算偏保守会让覆盖字比原文小一号，看起来就是「字发虚、糊成一片」。
-        let font = if l.exact {
+        // 译文视图不再为了塞进一行而把字号压到极小，放不下时走下面的自动换行。
+        let base_font = if l.exact {
             em_px.min(orig_fit * 1.3).clamp(4.0, 96.0)
+        } else if translated_view {
+            em_px.min(orig_fit * 1.02).clamp(4.0, 96.0)
         } else {
-            font
+            em_px.min(fit_w).min(orig_fit * 1.02).clamp(4.0, 96.0)
         };
+        // 译文超出可用宽度时自动换行：折成多行后必要时缩小字号，
+        // 让整块译文落在「本行顶部 → 下方最近文字框顶部」的纵向空间内，避免溢出页面或被下一行压住。
+        let mut wrapped: Option<(Vec<String>, f32)> = None;
+        if translated_view && text_weight(text) * base_font * 1.03 > text_w * 1.02 {
+            let max_w = (text_w * 0.985).max(w);
+            let wrap_right_norm = l.x0 + (text_w / page_w).max(orig_norm_w);
+            let mut slot_bottom = 1.0 - 0.012;
+            for (j, o) in snap.lines.iter().enumerate() {
+                if j == idx || o.y0 < l.y1 - 0.002 {
+                    continue;
+                }
+                let ox = o.x1.min(wrap_right_norm) - o.x0.max(l.x0);
+                if ox > 0.002 && o.y0 < slot_bottom {
+                    slot_bottom = o.y0;
+                }
+            }
+            let avail_h = ((slot_bottom - l.y0) * page_h).max(h);
+            let min_font = (base_font * 0.45).max(4.0);
+            let mut f = ((base_font * 2.0).round() / 2.0).max(min_font);
+            let (mut rows, mut midword) = wrap_text_rows(text, max_w, f);
+            while f > min_font {
+                let over_h = (rows.len() as f32) * f * TRANSLATE_LH > avail_h + 0.5;
+                // 单个单词被硬拆开很难看（例如窄标题 "Introduc/tion"）：优先缩字号让整词放下一行，
+                // 但最多缩到原字号的 70%，遇到长网址/代码标识符仍允许硬断。
+                let word_bad = midword && f > base_font * 0.70;
+                if !over_h && !word_bad {
+                    break;
+                }
+                f = (f - 0.5).max(min_font);
+                let r = wrap_text_rows(text, max_w, f);
+                rows = r.0;
+                midword = r.1;
+            }
+            if rows.len() > 1 || f < base_font - 0.01 {
+                wrapped = Some((rows, f));
+            }
+        }
         // 字号与基线对齐到 0.5px，减少小字号下的次像素模糊
-        let font = (font * 2.0).round() / 2.0;
+        let font = (base_font * 2.0).round() / 2.0;
         let line_h = font * 1.08;
         let text_top = ((h - line_h) * 0.5).max(0.0);
         let tx = x.round();
@@ -1068,20 +1206,43 @@ fn ocr_overlay_children(snap: &OcrOverlaySnap, page_w: f32, page_h: f32) -> Vec<
                 .h(px(h + pad_top + pad_bot))
                 .bg(rgb_from_triplet(l.bg)),
         );
-        texts.push(
-            div()
-                .absolute()
-                .left(px(tx))
-                .top(px(ty))
-                .w(px(text_w))
-                .h(px(line_h))
-                .whitespace_nowrap()
-                .text_size(px(font))
-                .line_height(px(line_h))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(rgb_from_triplet(l.fg))
-                .child(text.to_string()),
-        );
+        if let Some((rows, f)) = wrapped {
+            // 多行译文：逐行绝对定位，行距按缩小后的字号计算，整块在原始行框附近居中
+            let lh = f * TRANSLATE_LH;
+            let block_h = rows.len() as f32 * lh;
+            let start_y = y + ((h - block_h) * 0.5).max(0.0);
+            for (r, row) in rows.into_iter().enumerate() {
+                texts.push(
+                    div()
+                        .absolute()
+                        .left(px(tx))
+                        .top(px((start_y + r as f32 * lh).round()))
+                        .w(px(text_w))
+                        .h(px(lh))
+                        .whitespace_nowrap()
+                        .text_size(px(f))
+                        .line_height(px(lh))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgb_from_triplet(l.fg))
+                        .child(row),
+                );
+            }
+        } else {
+            texts.push(
+                div()
+                    .absolute()
+                    .left(px(tx))
+                    .top(px(ty))
+                    .w(px(text_w))
+                    .h(px(line_h))
+                    .whitespace_nowrap()
+                    .text_size(px(font))
+                    .line_height(px(line_h))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(rgb_from_triplet(l.fg))
+                    .child(text.to_string()),
+            );
+        }
     }
     backgrounds.extend(texts);
     backgrounds
